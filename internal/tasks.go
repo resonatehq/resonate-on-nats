@@ -6,7 +6,7 @@ import (
 
 // appendExecuteMsg records an execute message targeting the promise's resonate:target address.
 // If a message for the same address already exists, it is replaced (only the latest execute per address is kept).
-func appendExecuteMsg(state *OriginState, task *Task) {
+func appendExecuteMsg(state *OriginState, task *storedTask) {
 	p, ok := state.Promises[task.ID]
 	if !ok || p.Tags == nil {
 		return
@@ -41,9 +41,9 @@ func preloadPromises(state *OriginState, taskID string) []*Promise {
 	if branch == "" {
 		return result
 	}
-	for _, promise := range state.Promises {
-		if promise.ID != taskID && promise.Tags != nil && promise.Tags["resonate:branch"] == branch {
-			result = append(result, promise)
+	for _, sp := range state.Promises {
+		if sp.ID != taskID && sp.Tags != nil && sp.Tags["resonate:branch"] == branch {
+			result = append(result, sp.toPromise())
 		}
 	}
 	return result
@@ -80,7 +80,7 @@ func handleTaskGet(state *OriginState, head *RequestHead, data *TaskGetData, _ i
 	if !ok {
 		return Response("task.get", head.CorrID, 404, "not found")
 	}
-	return Response("task.get", head.CorrID, 200, taskData{Task: task})
+	return Response("task.get", head.CorrID, 200, taskData{Task: task.toTask()})
 }
 
 // handleTaskCreate implements transitions 7–14.
@@ -115,18 +115,18 @@ func handleTaskCreate(state *OriginState, head *RequestHead, data *TaskCreateDat
 			pid := data.PID
 			task.TTL = &ttl
 			task.PID = &pid
-			state.Leases[taskID] = now + data.TTL
-			delete(state.RetryTimeouts, taskID)
+			expiresAt := now + data.TTL
+			task.TimeoutAt = &expiresAt
 			return Response("task.create", head.CorrID, 200, taskWithPreload{
-				Task:    task,
-				Promise: state.Promises[taskID],
+				Task:    task.toTask(),
+				Promise: state.Promises[taskID].toPromise(),
 				Preload: preloadPromises(state, taskID),
 			})
 		case "fulfilled":
 			// Row 14: idempotent return.
 			return Response("task.create", head.CorrID, 200, taskWithPreload{
-				Task:    task,
-				Promise: state.Promises[taskID],
+				Task:    task.toTask(),
+				Promise: state.Promises[taskID].toPromise(),
 				Preload: preloadPromises(state, taskID),
 			})
 		default:
@@ -136,33 +136,33 @@ func handleTaskCreate(state *OriginState, head *RequestHead, data *TaskCreateDat
 	}
 
 	// Task does not exist: create promise + task atomically (rows 7–8).
-	p, _ := applyPromiseCreate(state, &actionData, now, now)
+	sp, _ := applyPromiseCreate(state, &actionData, now, now)
 
 	ttl := data.TTL
 	pid := data.PID
 
-	if p.IsPending() {
+	if sp.IsPending() {
 		// Row 7: promise pending → create acquired task.
-		task := &Task{
-			ID:      taskID,
-			State:   "acquired",
-			Version: 1,
-			Resumes: []string{},
-			TTL:     &ttl,
-			PID:     &pid,
+		expiresAt := now + data.TTL
+		task := &storedTask{
+			ID:        taskID,
+			State:     "acquired",
+			Version:   1,
+			Resumes:   []string{},
+			TTL:       &ttl,
+			PID:       &pid,
+			TimeoutAt: &expiresAt,
 		}
 		state.Tasks[taskID] = task
-		state.Leases[taskID] = now + data.TTL
-		delete(state.RetryTimeouts, taskID)
 		return Response("task.create", head.CorrID, 200, taskWithPreload{
-			Task:    task,
-			Promise: p,
+			Task:    task.toTask(),
+			Promise: sp.toPromise(),
 			Preload: preloadPromises(state, taskID),
 		})
 	}
 
 	// Row 8: promise already settled (timeoutAt <= now) → create fulfilled task.
-	task := &Task{
+	task := &storedTask{
 		ID:      taskID,
 		State:   "fulfilled",
 		Version: 0,
@@ -170,8 +170,8 @@ func handleTaskCreate(state *OriginState, head *RequestHead, data *TaskCreateDat
 	}
 	state.Tasks[taskID] = task
 	return Response("task.create", head.CorrID, 200, taskWithPreload{
-		Task:    task,
-		Promise: p,
+		Task:    task.toTask(),
+		Promise: sp.toPromise(),
 		Preload: preloadPromises(state, taskID),
 	})
 }
@@ -193,11 +193,11 @@ func handleTaskAcquire(state *OriginState, head *RequestHead, data *TaskAcquireD
 	pid := data.PID
 	task.TTL = &ttl
 	task.PID = &pid
-	state.Leases[data.ID] = now + data.TTL
-	delete(state.RetryTimeouts, data.ID)
+	expiresAt := now + data.TTL
+	task.TimeoutAt = &expiresAt
 	return Response("task.acquire", head.CorrID, 200, taskWithPreload{
-		Task:    task,
-		Promise: state.Promises[data.ID],
+		Task:    task.toTask(),
+		Promise: state.Promises[data.ID].toPromise(),
 		Preload: preloadPromises(state, data.ID),
 	})
 }
@@ -215,8 +215,8 @@ func handleTaskRelease(state *OriginState, head *RequestHead, data *TaskReleaseD
 	task.State = "pending"
 	task.TTL = nil
 	task.PID = nil
-	delete(state.Leases, data.ID)
-	state.RetryTimeouts[data.ID] = now + TaskRetryTTL
+	expiresAt := now + TaskRetryTTL
+	task.TimeoutAt = &expiresAt
 	appendExecuteMsg(state, task)
 	return Response("task.release", head.CorrID, 200, struct{}{})
 }
@@ -272,7 +272,7 @@ func handleTaskSuspend(state *OriginState, head *RequestHead, data *TaskSuspendD
 	task.TTL = nil
 	task.PID = nil
 	task.Resumes = []string{}
-	delete(state.Leases, data.ID)
+	task.TimeoutAt = nil
 	return Response("task.suspend", head.CorrID, 200, struct{}{})
 }
 
@@ -290,8 +290,7 @@ func handleTaskHalt(state *OriginState, head *RequestHead, data *TaskHaltData, _
 	task.State = "halted"
 	task.TTL = nil
 	task.PID = nil
-	delete(state.Leases, data.ID)
-	delete(state.RetryTimeouts, data.ID)
+	task.TimeoutAt = nil
 	return Response("task.halt", head.CorrID, 200, struct{}{})
 }
 
@@ -306,7 +305,8 @@ func handleTaskContinue(state *OriginState, head *RequestHead, data *TaskContinu
 		return Response("task.continue", head.CorrID, 409, "task is not halted")
 	}
 	task.State = "pending"
-	state.RetryTimeouts[data.ID] = now + TaskRetryTTL
+	expiresAt := now + TaskRetryTTL
+	task.TimeoutAt = &expiresAt
 	appendExecuteMsg(state, task)
 	return Response("task.continue", head.CorrID, 200, struct{}{})
 }
@@ -337,14 +337,13 @@ func handleTaskFulfill(state *OriginState, head *RequestHead, data *TaskFulfillD
 	task.TTL = nil
 	task.PID = nil
 	task.Resumes = []string{}
-	delete(state.Leases, data.ID)
-	delete(state.RetryTimeouts, data.ID)
+	task.TimeoutAt = nil
 
-	status, p := applyPromiseSettle(state, &actionData, now)
+	status, sp := applyPromiseSettle(state, &actionData, now)
 	if status == 404 {
 		return Response("task.fulfill", head.CorrID, 404, "promise not found")
 	}
-	return Response("task.fulfill", head.CorrID, 200, promiseData{Promise: p})
+	return Response("task.fulfill", head.CorrID, 200, promiseData{Promise: sp.toPromise()})
 }
 
 // handleTaskFence implements transitions 69–78 and the fence sub-transitions.
@@ -364,7 +363,7 @@ func handleTaskFence(state *OriginState, head *RequestHead, data *TaskFenceData,
 	}
 
 	var actionStatus int
-	var actionPromise *Promise
+	var actionPromise *storedPromise
 
 	switch actionReq.Kind {
 	case "promise.create":
@@ -386,19 +385,21 @@ func handleTaskFence(state *OriginState, head *RequestHead, data *TaskFenceData,
 		if err := json.Unmarshal(actionReq.Data, &actionData); err != nil {
 			return Response("task.fence", head.CorrID, 400, "bad action data")
 		}
-		var status int
-		status, actionPromise = applyPromiseSettle(state, &actionData, now)
-		actionStatus = status
+		actionStatus, actionPromise = applyPromiseSettle(state, &actionData, now)
 
 	default:
 		return Response("task.fence", head.CorrID, 400, "unsupported action kind")
 	}
 
+	var ap *Promise
+	if actionPromise != nil {
+		ap = actionPromise.toPromise()
+	}
 	return Response("task.fence", head.CorrID, 200, fenceResData{
 		Action: innerActionRes{
 			Kind: actionReq.Kind,
 			Head: ResponseHead{CorrID: head.CorrID, Status: actionStatus, Version: Version},
-			Data: promiseData{Promise: actionPromise},
+			Data: promiseData{Promise: ap},
 		},
 		Preload: preloadPromises(state, data.ID),
 	})
@@ -414,7 +415,8 @@ func handleTaskHeartbeat(state *OriginState, head *RequestHead, data *TaskHeartb
 		}
 		// Row 82: acquired + version matches → extend lease.
 		if task.State == "acquired" && task.Version == item.Version && task.TTL != nil {
-			state.Leases[item.ID] = now + *task.TTL
+			expiresAt := now + *task.TTL
+			task.TimeoutAt = &expiresAt
 		}
 		// All other cases are no-ops (rows 80–81, 83–88).
 	}

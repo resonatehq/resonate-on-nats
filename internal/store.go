@@ -25,27 +25,108 @@ func kvDecodeKey(key string) string {
 	return string(b)
 }
 
+// storedPromise is the KV-persisted form of a promise.
+type storedPromise struct {
+	ID        string            `json:"id"`
+	State     string            `json:"state"`
+	Param     Value             `json:"param"`
+	Value     Value             `json:"value"`
+	Tags      map[string]string `json:"tags"`
+	TimeoutAt int64             `json:"timeoutAt"`
+	CreatedAt int64             `json:"createdAt"`
+	SettledAt *int64            `json:"settledAt,omitempty"`
+}
+
+func (sp *storedPromise) IsPending() bool { return sp.State == "pending" }
+func (sp *storedPromise) IsSettled() bool { return sp.State != "pending" }
+func (sp *storedPromise) HasTarget() bool {
+	return sp.Tags != nil && sp.Tags["resonate:target"] != ""
+}
+func (sp *storedPromise) IsTimer() bool {
+	return sp.Tags != nil && sp.Tags["resonate:timer"] == "true"
+}
+
+func (sp *storedPromise) toPromise() *Promise {
+	return &Promise{
+		ID:        sp.ID,
+		State:     sp.State,
+		Param:     sp.Param,
+		Value:     sp.Value,
+		Tags:      sp.Tags,
+		TimeoutAt: sp.TimeoutAt,
+		CreatedAt: sp.CreatedAt,
+		SettledAt: sp.SettledAt,
+	}
+}
+
+// storedTask is the KV-persisted form of a task. TimeoutAt is serialized here
+// so timeouts survive KV round-trips; it is absent from the public Task type
+// and therefore absent from API responses.
+type storedTask struct {
+	ID        string   `json:"id"`
+	State     string   `json:"state"`
+	Version   int      `json:"version"`
+	Resumes   []string `json:"resumes"`
+	TTL       *int64   `json:"ttl,omitempty"`
+	PID       *string  `json:"pid,omitempty"`
+	TimeoutAt *int64   `json:"timeoutAt,omitempty"`
+}
+
+func (st *storedTask) toTask() *Task {
+	return &Task{
+		ID:      st.ID,
+		State:   st.State,
+		Version: st.Version,
+		Resumes: st.Resumes,
+		TTL:     st.TTL,
+		PID:     st.PID,
+	}
+}
+
+// storedSchedule is the KV-persisted form of a schedule.
+type storedSchedule struct {
+	ID             string            `json:"id"`
+	Cron           string            `json:"cron"`
+	PromiseID      string            `json:"promiseId"`
+	PromiseTimeout int64             `json:"promiseTimeout"`
+	PromiseParam   Value             `json:"promiseParam"`
+	PromiseTags    map[string]string `json:"promiseTags"`
+	CreatedAt      int64             `json:"createdAt"`
+	NextRunAt      int64             `json:"nextRunAt"`
+	LastRunAt      *int64            `json:"lastRunAt,omitempty"`
+}
+
+func (ss *storedSchedule) toSchedule() *Schedule {
+	return &Schedule{
+		ID:             ss.ID,
+		Cron:           ss.Cron,
+		PromiseID:      ss.PromiseID,
+		PromiseTimeout: ss.PromiseTimeout,
+		PromiseParam:   ss.PromiseParam,
+		PromiseTags:    ss.PromiseTags,
+		CreatedAt:      ss.CreatedAt,
+		NextRunAt:      ss.NextRunAt,
+		LastRunAt:      ss.LastRunAt,
+	}
+}
+
 type OriginState struct {
-	Promises      map[string]*Promise  `json:"promises"`
-	Tasks         map[string]*Task     `json:"tasks"`
-	Schedules     map[string]*Schedule `json:"schedules"`
-	Callbacks     map[string][]string  `json:"callbacks"`     // promise ID → awaiter promise IDs
-	Listeners     map[string][]string  `json:"listeners"`     // promise ID → listener addresses
-	Leases        map[string]int64     `json:"leases"`        // task ID → lease expiry ms
-	RetryTimeouts map[string]int64     `json:"retryTimeouts"` // task ID → retry expiry ms
-	Messages      []OutgoingMessage    `json:"messages"`      // outgoing execute/unblock messages
+	Promises  map[string]*storedPromise  `json:"promises"`
+	Tasks     map[string]*storedTask     `json:"tasks"`
+	Schedules map[string]*storedSchedule `json:"schedules"`
+	Callbacks map[string][]string        `json:"callbacks"` // promise ID → awaiter promise IDs
+	Listeners map[string][]string        `json:"listeners"` // promise ID → listener addresses
+	Messages  []OutgoingMessage          `json:"messages"`  // outgoing execute/unblock messages
 }
 
 func newOriginState() *OriginState {
 	return &OriginState{
-		Promises:      make(map[string]*Promise),
-		Tasks:         make(map[string]*Task),
-		Schedules:     make(map[string]*Schedule),
-		Callbacks:     make(map[string][]string),
-		Listeners:     make(map[string][]string),
-		Leases:        make(map[string]int64),
-		RetryTimeouts: make(map[string]int64),
-		Messages:      []OutgoingMessage{},
+		Promises:  make(map[string]*storedPromise),
+		Tasks:     make(map[string]*storedTask),
+		Schedules: make(map[string]*storedSchedule),
+		Callbacks: make(map[string][]string),
+		Listeners: make(map[string][]string),
+		Messages:  []OutgoingMessage{},
 	}
 }
 
@@ -76,25 +157,19 @@ func LoadState(kv nats.KeyValue, cache map[string]*cacheEntry, origin string) (*
 		return nil, 0, fmt.Errorf("unmarshal: %w", err)
 	}
 	if state.Promises == nil {
-		state.Promises = make(map[string]*Promise)
+		state.Promises = make(map[string]*storedPromise)
 	}
 	if state.Tasks == nil {
-		state.Tasks = make(map[string]*Task)
+		state.Tasks = make(map[string]*storedTask)
 	}
 	if state.Schedules == nil {
-		state.Schedules = make(map[string]*Schedule)
+		state.Schedules = make(map[string]*storedSchedule)
 	}
 	if state.Callbacks == nil {
 		state.Callbacks = make(map[string][]string)
 	}
 	if state.Listeners == nil {
 		state.Listeners = make(map[string][]string)
-	}
-	if state.Leases == nil {
-		state.Leases = make(map[string]int64)
-	}
-	if state.RetryTimeouts == nil {
-		state.RetryTimeouts = make(map[string]int64)
 	}
 	if state.Messages == nil {
 		state.Messages = []OutgoingMessage{}

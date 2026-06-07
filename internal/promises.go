@@ -3,44 +3,43 @@ package internal
 import "encoding/json"
 
 type promiseData struct {
-	Promise *Promise `json:"promise"`
+	Promise *Promise `json:"promise,omitempty"`
 }
 
 // applyTimeouts expires all pending promises whose timeoutAt <= now.
 // Called before every handler invocation so handlers always see a consistent state.
 func applyTimeouts(state *OriginState, now int64) {
-	for _, p := range state.Promises {
-		if !p.IsPending() || now < p.TimeoutAt {
+	for _, sp := range state.Promises {
+		if !sp.IsPending() || now < sp.TimeoutAt {
 			continue
 		}
 		newState := "rejected_timedout"
-		if p.IsTimer() {
+		if sp.IsTimer() {
 			newState = "resolved"
 		}
-		settlePromise(state, p, newState, Value{}, p.TimeoutAt)
+		settlePromise(state, sp, newState, Value{}, sp.TimeoutAt)
 	}
 }
 
-// settlePromise transitions p to newState and fires all settlement side effects.
-func settlePromise(state *OriginState, p *Promise, newState string, value Value, now int64) {
+// settlePromise transitions sp to newState and fires all settlement side effects.
+func settlePromise(state *OriginState, sp *storedPromise, newState string, value Value, now int64) {
 	settled := now
-	p.State = newState
-	p.Value = value
-	p.SettledAt = &settled
+	sp.State = newState
+	sp.Value = value
+	sp.SettledAt = &settled
 
 	// EnqueueSettle: fulfill the associated task if the promise had a target address.
-	if p.HasTarget() {
-		if task, ok := state.Tasks[p.ID]; ok && task.State != "fulfilled" {
+	if sp.HasTarget() {
+		if task, ok := state.Tasks[sp.ID]; ok && task.State != "fulfilled" {
 			task.State = "fulfilled"
 			task.TTL = nil
 			task.PID = nil
-			delete(state.RetryTimeouts, p.ID)
-			delete(state.Leases, p.ID)
+			task.TimeoutAt = nil
 			// Remove the task from all callback lists it registered as an awaiter.
 			for depID, awaiters := range state.Callbacks {
 				filtered := awaiters[:0]
 				for _, aid := range awaiters {
-					if aid != p.ID {
+					if aid != sp.ID {
 						filtered = append(filtered, aid)
 					}
 				}
@@ -55,40 +54,41 @@ func settlePromise(state *OriginState, p *Promise, newState string, value Value,
 
 	// EnqueueResume: wake each awaiter task by appending the settled promise ID to its
 	// resumes queue. Suspended tasks transition back to pending with a retry timeout and execute message.
-	for _, awaiterID := range state.Callbacks[p.ID] {
+	for _, awaiterID := range state.Callbacks[sp.ID] {
 		if task, ok := state.Tasks[awaiterID]; ok {
-			task.Resumes = append(task.Resumes, p.ID)
+			task.Resumes = append(task.Resumes, sp.ID)
 			if task.State == "suspended" {
 				task.State = "pending"
-				state.RetryTimeouts[awaiterID] = now + TaskRetryTTL
+				expiresAt := now + TaskRetryTTL
+				task.TimeoutAt = &expiresAt
 				appendExecuteMsg(state, task)
 			}
 		}
 	}
-	delete(state.Callbacks, p.ID)
+	delete(state.Callbacks, sp.ID)
 
 	// Send(Unblock): append UnblockMsg to state.Messages for each listener address.
-	for _, addr := range state.Listeners[p.ID] {
+	for _, addr := range state.Listeners[sp.ID] {
 		msg := UnblockMsg{
 			Kind: "unblock",
-			Data: UnblockMsgData{Promise: p},
+			Data: UnblockMsgData{Promise: sp.toPromise()},
 		}
 		b, _ := json.Marshal(msg)
 		state.Messages = append(state.Messages, OutgoingMessage{Address: addr, Message: b})
 	}
-	delete(state.Listeners, p.ID)
+	delete(state.Listeners, sp.ID)
 }
 
 func handlePromiseGet(state *OriginState, head *RequestHead, data *PromiseGetData, _ int64) []byte {
-	p, ok := state.Promises[data.ID]
+	sp, ok := state.Promises[data.ID]
 	if !ok {
 		return Response("promise.get", head.CorrID, 404, "not found")
 	}
-	return Response("promise.get", head.CorrID, 200, promiseData{Promise: p})
+	return Response("promise.get", head.CorrID, 200, promiseData{Promise: sp.toPromise()})
 }
 
 // applyPromiseCreate creates a new promise or returns the existing one (idempotent).
-// Returns (promise, true) if the promise already existed, (promise, false) if newly created.
+// Returns (storedPromise, true) if the promise already existed, (storedPromise, false) if newly created.
 // Used by handlePromiseCreate and handleTaskFence.
 // applyTimeouts has already run, so any previously-pending promise that timed out
 // is already settled; the only non-trivial case is a brand-new promise.
@@ -96,7 +96,7 @@ func handlePromiseGet(state *OriginState, head *RequestHead, data *PromiseGetDat
 // createdAt is the back-dated birth time of the promise; for schedule-fired promises
 // this is the cron slot (firedAt), for all other callers it equals now.
 // now is the current wall/tick time used to decide immediate settlement.
-func applyPromiseCreate(state *OriginState, data *PromiseCreateData, createdAt, now int64) (*Promise, bool) {
+func applyPromiseCreate(state *OriginState, data *PromiseCreateData, createdAt, now int64) (*storedPromise, bool) {
 	if existing, ok := state.Promises[data.ID]; ok {
 		return existing, true
 	}
@@ -110,7 +110,7 @@ func applyPromiseCreate(state *OriginState, data *PromiseCreateData, createdAt, 
 
 	if now < *data.TimeoutAt {
 		// t < o: create pending promise (rows 10, 24, 38, 52).
-		p := &Promise{
+		sp := &storedPromise{
 			ID:        data.ID,
 			State:     "pending",
 			Param:     data.Param,
@@ -118,19 +118,20 @@ func applyPromiseCreate(state *OriginState, data *PromiseCreateData, createdAt, 
 			TimeoutAt: *data.TimeoutAt,
 			CreatedAt: createdAt,
 		}
-		state.Promises[data.ID] = p
+		state.Promises[data.ID] = sp
 		if hasTarget {
 			_ = isTimer
-			task := &Task{
-				ID:      data.ID,
-				State:   "pending",
-				Version: 0,
-				Resumes: []string{},
+			expiresAt := now + TaskRetryTTL
+			st := &storedTask{
+				ID:        data.ID,
+				State:     "pending",
+				Version:   0,
+				Resumes:   []string{},
+				TimeoutAt: &expiresAt,
 			}
-			state.Tasks[data.ID] = task
-			state.RetryTimeouts[data.ID] = now + TaskRetryTTL
+			state.Tasks[data.ID] = st
 		}
-		return p, false
+		return sp, false
 	}
 
 	// t >= o: create immediately-settled promise (rows 11, 25, 39, 53).
@@ -142,7 +143,7 @@ func applyPromiseCreate(state *OriginState, data *PromiseCreateData, createdAt, 
 		newState = "resolved"
 	}
 	settled := *data.TimeoutAt
-	p := &Promise{
+	sp := &storedPromise{
 		ID:        data.ID,
 		State:     newState,
 		Param:     data.Param,
@@ -151,51 +152,51 @@ func applyPromiseCreate(state *OriginState, data *PromiseCreateData, createdAt, 
 		CreatedAt: min(createdAt, *data.TimeoutAt),
 		SettledAt: &settled,
 	}
-	state.Promises[data.ID] = p
+	state.Promises[data.ID] = sp
 	if hasTarget {
-		task := &Task{
+		st := &storedTask{
 			ID:      data.ID,
 			State:   "fulfilled",
 			Version: 0,
 			Resumes: []string{},
 		}
-		state.Tasks[data.ID] = task
+		state.Tasks[data.ID] = st
 	}
-	return p, false
+	return sp, false
 }
 
 // applyPromiseSettle settles a pending promise. Returns (404, nil) if the promise does not exist.
 // Used by handlePromiseSettle and handleTaskFence/handleTaskFulfill.
-func applyPromiseSettle(state *OriginState, data *PromiseSettleData, now int64) (int, *Promise) {
-	p, ok := state.Promises[data.ID]
+func applyPromiseSettle(state *OriginState, data *PromiseSettleData, now int64) (int, *storedPromise) {
+	sp, ok := state.Promises[data.ID]
 	if !ok {
 		return 404, nil
 	}
-	if p.IsSettled() {
-		return 200, p
+	if sp.IsSettled() {
+		return 200, sp
 	}
-	settlePromise(state, p, data.State, data.Value, now)
-	return 200, p
+	settlePromise(state, sp, data.State, data.Value, now)
+	return 200, sp
 }
 
 // handlePromiseCreate implements transitions 10–65 from transitions-promises.md.
 func handlePromiseCreate(state *OriginState, head *RequestHead, data *PromiseCreateData, now int64) []byte {
-	p, existed := applyPromiseCreate(state, data, now, now)
+	sp, existed := applyPromiseCreate(state, data, now, now)
 	if !existed {
 		if task, ok := state.Tasks[data.ID]; ok && task.State == "pending" {
 			appendExecuteMsg(state, task)
 		}
 	}
-	return Response("promise.create", head.CorrID, 200, promiseData{Promise: p})
+	return Response("promise.create", head.CorrID, 200, promiseData{Promise: sp.toPromise()})
 }
 
 // handlePromiseSettle implements transitions 66–92 from transitions-promises.md.
 func handlePromiseSettle(state *OriginState, head *RequestHead, data *PromiseSettleData, now int64) []byte {
-	status, p := applyPromiseSettle(state, data, now)
+	status, sp := applyPromiseSettle(state, data, now)
 	if status == 404 {
 		return Response("promise.settle", head.CorrID, 404, "not found")
 	}
-	return Response("promise.settle", head.CorrID, 200, promiseData{Promise: p})
+	return Response("promise.settle", head.CorrID, 200, promiseData{Promise: sp.toPromise()})
 }
 
 // handlePromiseRegisterCallback implements transitions 93–121 from transitions-promises.md.
@@ -219,7 +220,7 @@ func handlePromiseRegisterCallback(state *OriginState, head *RequestHead, data *
 		if awaiter.IsPending() {
 			state.Callbacks[data.Awaited] = append(state.Callbacks[data.Awaited], data.Awaiter)
 		}
-		return Response("promise.register_callback", head.CorrID, 200, promiseData{Promise: awaited})
+		return Response("promise.register_callback", head.CorrID, 200, promiseData{Promise: awaited.toPromise()})
 	}
 
 	// Awaited is already settled: immediately fire EnqueueResume (rows 112, 115, 118, 121).
@@ -229,7 +230,7 @@ func handlePromiseRegisterCallback(state *OriginState, head *RequestHead, data *
 			task.State = "pending"
 		}
 	}
-	return Response("promise.register_callback", head.CorrID, 200, promiseData{Promise: awaited})
+	return Response("promise.register_callback", head.CorrID, 200, promiseData{Promise: awaited.toPromise()})
 }
 
 // handlePromiseRegisterListener implements transitions 122–130 from transitions-promises.md.
@@ -243,5 +244,5 @@ func handlePromiseRegisterListener(state *OriginState, head *RequestHead, data *
 		state.Listeners[data.Awaited] = append(state.Listeners[data.Awaited], data.Address)
 	}
 	// If already settled: return as-is, no registration (rows 127–130).
-	return Response("promise.register_listener", head.CorrID, 200, promiseData{Promise: awaited})
+	return Response("promise.register_listener", head.CorrID, 200, promiseData{Promise: awaited.toPromise()})
 }

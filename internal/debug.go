@@ -131,70 +131,40 @@ func handleDebugTick(kv nats.KeyValue, head *RequestHead, data *DebugTickData) [
 		changed := false
 
 		// Apply promise timeouts: expire pending promises whose timeoutAt <= t.
-		for _, p := range state.Promises {
-			if !p.IsPending() || t < p.TimeoutAt {
+		for _, sp := range state.Promises {
+			if !sp.IsPending() || t < sp.TimeoutAt {
 				continue
 			}
 			newState := "rejected_timedout"
-			if p.IsTimer() {
+			if sp.IsTimer() {
 				newState = "resolved"
 			}
-			settlePromise(&state, p, newState, Value{}, p.TimeoutAt)
+			settlePromise(&state, sp, newState, Value{}, sp.TimeoutAt)
 			changed = true
 		}
 
-		// Collect lease timeouts to process (avoid mutating map during range).
-		type leaseExpiry struct {
-			taskID string
-			expiry int64
-		}
-		var expiredLeases []leaseExpiry
-		for taskID, expiry := range state.Leases {
-			if expiry <= t {
-				expiredLeases = append(expiredLeases, leaseExpiry{taskID, expiry})
-			}
-		}
-
-		// Apply lease timeouts: release acquired tasks whose lease has expired.
-		for _, le := range expiredLeases {
-			task, ok := state.Tasks[le.taskID]
-			if !ok || task.State != "acquired" {
-				delete(state.Leases, le.taskID)
-				changed = true
+		// Apply task timeouts: lease expiry (acquired) and retry expiry (pending).
+		for _, task := range state.Tasks {
+			if task.TimeoutAt == nil || *task.TimeoutAt > t {
 				continue
 			}
-			task.State = "pending"
-			task.TTL = nil
-			task.PID = nil
-			delete(state.Leases, le.taskID)
-			state.RetryTimeouts[le.taskID] = t + TaskRetryTTL
-			appendExecuteMsg(&state, task)
-			changed = true
-		}
-
-		// Collect retry timeouts to process.
-		type retryExpiry struct {
-			taskID string
-			expiry int64
-		}
-		var expiredRetries []retryExpiry
-		for taskID, expiry := range state.RetryTimeouts {
-			if expiry <= t {
-				expiredRetries = append(expiredRetries, retryExpiry{taskID, expiry})
-			}
-		}
-
-		// Apply retry timeouts: re-send execute for pending tasks whose retry timeout expired.
-		for _, re := range expiredRetries {
-			task, ok := state.Tasks[re.taskID]
-			if !ok || task.State != "pending" {
-				delete(state.RetryTimeouts, re.taskID)
+			retryExpiry := t + TaskRetryTTL
+			switch task.State {
+			case "acquired":
+				task.State = "pending"
+				task.TTL = nil
+				task.PID = nil
+				task.TimeoutAt = &retryExpiry
+				appendExecuteMsg(&state, task)
 				changed = true
-				continue
+			case "pending":
+				task.TimeoutAt = &retryExpiry
+				appendExecuteMsg(&state, task)
+				changed = true
+			default:
+				task.TimeoutAt = nil
+				changed = true
 			}
-			state.RetryTimeouts[re.taskID] = t + TaskRetryTTL
-			appendExecuteMsg(&state, task)
-			changed = true
 		}
 
 		// Fire scheduled runs whose NextRunAt <= t.
@@ -308,12 +278,12 @@ func handleDebugSnap(kv nats.KeyValue, head *RequestHead) []byte {
 		initOriginState(&state)
 		origin := kvDecodeKey(key)
 
-		for _, p := range state.Promises {
-			snap.Promises = append(snap.Promises, promiseSnap{Promise: *p, Origin: origin})
-			if p.IsPending() {
+		for _, sp := range state.Promises {
+			snap.Promises = append(snap.Promises, promiseSnap{Promise: *sp.toPromise(), Origin: origin})
+			if sp.IsPending() {
 				snap.PromiseTimeouts = append(snap.PromiseTimeouts, promiseTimeoutSnap{
-					ID:      p.ID,
-					Timeout: p.TimeoutAt,
+					ID:      sp.ID,
+					Timeout: sp.TimeoutAt,
 					Origin:  origin,
 				})
 			}
@@ -339,33 +309,31 @@ func handleDebugSnap(kv nats.KeyValue, head *RequestHead) []byte {
 			}
 		}
 
+		for _, st := range state.Tasks {
+			snap.Tasks = append(snap.Tasks, taskSnap{Task: *st.toTask(), Origin: origin})
+		}
+
 		for _, task := range state.Tasks {
-			snap.Tasks = append(snap.Tasks, taskSnap{Task: *task, Origin: origin})
-		}
-
-		for taskID, expiry := range state.Leases {
+			if task.TimeoutAt == nil {
+				continue
+			}
+			timeoutType := TaskTimeoutTypeRetry
+			if task.State == "acquired" {
+				timeoutType = TaskTimeoutTypeLease
+			}
 			snap.TaskTimeouts = append(snap.TaskTimeouts, taskTimeoutSnap{
-				ID:      taskID,
-				Type:    TaskTimeoutTypeLease,
-				Timeout: expiry,
+				ID:      task.ID,
+				Type:    timeoutType,
+				Timeout: *task.TimeoutAt,
 				Origin:  origin,
 			})
 		}
 
-		for taskID, expiry := range state.RetryTimeouts {
-			snap.TaskTimeouts = append(snap.TaskTimeouts, taskTimeoutSnap{
-				ID:      taskID,
-				Type:    TaskTimeoutTypeRetry,
-				Timeout: expiry,
-				Origin:  origin,
-			})
-		}
-
-		for _, s := range state.Schedules {
-			snap.Schedules = append(snap.Schedules, scheduleSnap{Schedule: *s, Origin: origin})
+		for _, ss := range state.Schedules {
+			snap.Schedules = append(snap.Schedules, scheduleSnap{Schedule: *ss.toSchedule(), Origin: origin})
 			snap.ScheduleTimeouts = append(snap.ScheduleTimeouts, scheduleTimeoutSnap{
-				ID:      s.ID,
-				Timeout: s.NextRunAt,
+				ID:      ss.ID,
+				Timeout: ss.NextRunAt,
 				Origin:  origin,
 			})
 		}
@@ -384,25 +352,19 @@ func handleDebugSnap(kv nats.KeyValue, head *RequestHead) []byte {
 // initOriginState ensures all maps/slices in a loaded state are non-nil.
 func initOriginState(s *OriginState) {
 	if s.Promises == nil {
-		s.Promises = make(map[string]*Promise)
+		s.Promises = make(map[string]*storedPromise)
 	}
 	if s.Tasks == nil {
-		s.Tasks = make(map[string]*Task)
+		s.Tasks = make(map[string]*storedTask)
 	}
 	if s.Schedules == nil {
-		s.Schedules = make(map[string]*Schedule)
+		s.Schedules = make(map[string]*storedSchedule)
 	}
 	if s.Callbacks == nil {
 		s.Callbacks = make(map[string][]string)
 	}
 	if s.Listeners == nil {
 		s.Listeners = make(map[string][]string)
-	}
-	if s.Leases == nil {
-		s.Leases = make(map[string]int64)
-	}
-	if s.RetryTimeouts == nil {
-		s.RetryTimeouts = make(map[string]int64)
 	}
 	if s.Messages == nil {
 		s.Messages = []OutgoingMessage{}

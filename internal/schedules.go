@@ -47,23 +47,23 @@ func evalPromiseID(tmpl string, scheduleID string, timestamp int64) string {
 
 // handleScheduleGet implements schedule get.
 func handleScheduleGet(state *OriginState, head *RequestHead, data *ScheduleGetData, _ int64) []byte {
-	s, ok := state.Schedules[data.ID]
+	ss, ok := state.Schedules[data.ID]
 	if !ok {
 		return Response("schedule.get", head.CorrID, 404, "not found")
 	}
-	return Response("schedule.get", head.CorrID, 200, scheduleData{Schedule: s})
+	return Response("schedule.get", head.CorrID, 200, scheduleData{Schedule: ss.toSchedule()})
 }
 
 // handleScheduleCreate stores a new schedule (idempotent by ID).
 func handleScheduleCreate(state *OriginState, head *RequestHead, data *ScheduleCreateData, now int64) []byte {
 	if existing, ok := state.Schedules[data.ID]; ok {
-		return Response("schedule.create", head.CorrID, 200, scheduleData{Schedule: existing})
+		return Response("schedule.create", head.CorrID, 200, scheduleData{Schedule: existing.toSchedule()})
 	}
 	sched, err := parseCron(data.Cron)
 	if err != nil {
 		return Response("schedule.create", head.CorrID, 400, "invalid cron expression")
 	}
-	s := &Schedule{
+	ss := &storedSchedule{
 		ID:             data.ID,
 		Cron:           data.Cron,
 		PromiseID:      data.PromiseID,
@@ -73,8 +73,8 @@ func handleScheduleCreate(state *OriginState, head *RequestHead, data *ScheduleC
 		CreatedAt:      now,
 		NextRunAt:      sched.Next(time.UnixMilli(now)).UnixMilli(),
 	}
-	state.Schedules[data.ID] = s
-	return Response("schedule.create", head.CorrID, 200, scheduleData{Schedule: s})
+	state.Schedules[data.ID] = ss
+	return Response("schedule.create", head.CorrID, 200, scheduleData{Schedule: ss.toSchedule()})
 }
 
 // handleScheduleDelete removes a schedule by ID.
