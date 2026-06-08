@@ -97,6 +97,9 @@ func handleDebugReset(kv nats.KeyValue, head *RequestHead) []byte {
 		return Response("debug.reset", head.CorrID, 500, fmt.Sprintf("kv keys: %s", err))
 	}
 	for _, key := range keys {
+		if key == DebugOrigin {
+			continue
+		}
 		if err := kv.Delete(key); err != nil {
 			return Response("debug.reset", head.CorrID, 500, fmt.Sprintf("kv delete %s: %s", key, err))
 		}
@@ -202,16 +205,19 @@ func handleDebugTick(kv nats.KeyValue, head *RequestHead, data *DebugTickData) [
 				var pRevision uint64
 				pEntry, pErr := kv.Get(kvKey(promiseID))
 				if errors.Is(pErr, nats.ErrKeyNotFound) {
-					pState = *newOriginState()
+					pState = *newOriginState(promiseID)
 				} else if pErr == nil {
 					if err := json.Unmarshal(pEntry.Value(), &pState); err == nil {
 						initOriginState(&pState)
 						pRevision = pEntry.Revision()
 					} else {
-						pState = *newOriginState()
+						pState = *newOriginState(promiseID)
 					}
 				}
-				applyPromiseCreate(&pState, pd, firedAt, t)
+				_, task, created := applyPromiseCreate(&pState, pd, firedAt, t)
+				if created && task != nil && task.State == "pending" {
+					appendExecuteMsg(&pState, task)
+				}
 				if pData, err := json.Marshal(&pState); err == nil {
 					if pRevision == 0 {
 						kv.Create(kvKey(promiseID), pData) //nolint
@@ -276,7 +282,10 @@ func handleDebugSnap(kv nats.KeyValue, head *RequestHead) []byte {
 			continue
 		}
 		initOriginState(&state)
-		origin := kvDecodeKey(key)
+		origin := state.Origin
+		if origin == "" {
+			origin = kvDecodeKey(key)
+		}
 
 		for _, sp := range state.Promises {
 			snap.Promises = append(snap.Promises, promiseSnap{Promise: *sp.toPromise(), Origin: origin})

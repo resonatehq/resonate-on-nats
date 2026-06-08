@@ -67,14 +67,26 @@ func settlePromise(state *OriginState, sp *storedPromise, newState string, value
 	}
 	delete(state.Callbacks, sp.ID)
 
-	// Send(Unblock): append UnblockMsg to state.Messages for each listener address.
+	// Send(Unblock): upsert UnblockMsg for each listener address.
 	for _, addr := range state.Listeners[sp.ID] {
+		dedupID := state.Origin + ":" + sp.ID + ":" + addr
 		msg := UnblockMsg{
 			Kind: "unblock",
 			Data: UnblockMsgData{Promise: sp.toPromise()},
 		}
 		b, _ := json.Marshal(msg)
-		state.Messages = append(state.Messages, OutgoingMessage{Address: addr, Message: b})
+		outgoing := OutgoingMessage{Address: addr, Message: b, DedupID: dedupID, RequireAck: false}
+		upserted := false
+		for i, m := range state.Messages {
+			if m.DedupID == dedupID {
+				state.Messages[i] = outgoing
+				upserted = true
+				break
+			}
+		}
+		if !upserted {
+			state.Messages = append(state.Messages, outgoing)
+		}
 	}
 	delete(state.Listeners, sp.ID)
 }
@@ -88,17 +100,20 @@ func handlePromiseGet(state *OriginState, head *RequestHead, data *PromiseGetDat
 }
 
 // applyPromiseCreate creates a new promise or returns the existing one (idempotent).
-// Returns (storedPromise, true) if the promise already existed, (storedPromise, false) if newly created.
-// Used by handlePromiseCreate and handleTaskFence.
-// applyTimeouts has already run, so any previously-pending promise that timed out
-// is already settled; the only non-trivial case is a brand-new promise.
+// Returns (promise, task, created):
+//   - promise is always the resulting promise (new or existing).
+//   - task is the associated task if one exists after the call, nil otherwise.
+//   - created is true if the promise was newly created (false if it already existed).
+//
+// Callers that need to enqueue an execute message should do so when
+// created && task != nil && task.State == "pending".
 //
 // createdAt is the back-dated birth time of the promise; for schedule-fired promises
 // this is the cron slot (firedAt), for all other callers it equals now.
 // now is the current wall/tick time used to decide immediate settlement.
-func applyPromiseCreate(state *OriginState, data *PromiseCreateData, createdAt, now int64) (*storedPromise, bool) {
+func applyPromiseCreate(state *OriginState, data *PromiseCreateData, createdAt, now int64) (*storedPromise, *storedTask, bool) {
 	if existing, ok := state.Promises[data.ID]; ok {
-		return existing, true
+		return existing, state.Tasks[data.ID], false
 	}
 
 	if data.Tags == nil {
@@ -130,8 +145,9 @@ func applyPromiseCreate(state *OriginState, data *PromiseCreateData, createdAt, 
 				TimeoutAt: &expiresAt,
 			}
 			state.Tasks[data.ID] = st
+			return sp, st, true
 		}
-		return sp, false
+		return sp, nil, true
 	}
 
 	// t >= o: create immediately-settled promise (rows 11, 25, 39, 53).
@@ -161,8 +177,9 @@ func applyPromiseCreate(state *OriginState, data *PromiseCreateData, createdAt, 
 			Resumes: []string{},
 		}
 		state.Tasks[data.ID] = st
+		return sp, st, true
 	}
-	return sp, false
+	return sp, nil, true
 }
 
 // applyPromiseSettle settles a pending promise. Returns (404, nil) if the promise does not exist.
@@ -181,11 +198,9 @@ func applyPromiseSettle(state *OriginState, data *PromiseSettleData, now int64) 
 
 // handlePromiseCreate implements transitions 10–65 from transitions-promises.md.
 func handlePromiseCreate(state *OriginState, head *RequestHead, data *PromiseCreateData, now int64) []byte {
-	sp, existed := applyPromiseCreate(state, data, now, now)
-	if !existed {
-		if task, ok := state.Tasks[data.ID]; ok && task.State == "pending" {
-			appendExecuteMsg(state, task)
-		}
+	sp, task, created := applyPromiseCreate(state, data, now, now)
+	if created && task != nil && task.State == "pending" {
+		appendExecuteMsg(state, task)
 	}
 	return Response("promise.create", head.CorrID, 200, promiseData{Promise: sp.toPromise()})
 }

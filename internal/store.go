@@ -111,6 +111,7 @@ func (ss *storedSchedule) toSchedule() *Schedule {
 }
 
 type OriginState struct {
+	Origin    string                     `json:"origin"`
 	Promises  map[string]*storedPromise  `json:"promises"`
 	Tasks     map[string]*storedTask     `json:"tasks"`
 	Schedules map[string]*storedSchedule `json:"schedules"`
@@ -119,8 +120,9 @@ type OriginState struct {
 	Messages  []OutgoingMessage          `json:"messages"`  // outgoing execute/unblock messages
 }
 
-func newOriginState() *OriginState {
+func newOriginState(origin string) *OriginState {
 	return &OriginState{
+		Origin:    origin,
 		Promises:  make(map[string]*storedPromise),
 		Tasks:     make(map[string]*storedTask),
 		Schedules: make(map[string]*storedSchedule),
@@ -144,7 +146,7 @@ func LoadState(kv nats.KeyValue, cache map[string]*cacheEntry, origin string) (*
 
 	entry, err := kv.Get(kvKey(origin))
 	if errors.Is(err, nats.ErrKeyNotFound) {
-		state := newOriginState()
+		state := newOriginState(origin)
 		cache[origin] = &cacheEntry{state: state, revision: 0}
 		return state, 0, nil
 	}
@@ -175,6 +177,7 @@ func LoadState(kv nats.KeyValue, cache map[string]*cacheEntry, origin string) (*
 		state.Messages = []OutgoingMessage{}
 	}
 
+	state.Origin = origin
 	rev := entry.Revision()
 	cache[origin] = &cacheEntry{state: &state, revision: rev}
 	return &state, rev, nil

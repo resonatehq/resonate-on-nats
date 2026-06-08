@@ -250,8 +250,10 @@ type UnblockMsg struct {
 }
 
 type OutgoingMessage struct {
-	Address string          `json:"address"`
-	Message json.RawMessage `json:"message"`
+	Address    string          `json:"address"`
+	Message    json.RawMessage `json:"message"`
+	DedupID    string          `json:"dedupId"`
+	RequireAck bool            `json:"requireAck"`
 }
 
 const (

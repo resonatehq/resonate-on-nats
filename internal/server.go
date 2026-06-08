@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -56,7 +57,11 @@ func Serve(ctx context.Context, nc *nats.Conn, js nats.JetStreamContext, partiti
 					if entry == nil {
 						continue
 					}
-					debugMode.Store(entry.Operation() != nats.KeyValueDelete && entry.Operation() != nats.KeyValuePurge)
+					active := entry.Operation() != nats.KeyValueDelete && entry.Operation() != nats.KeyValuePurge
+					debugMode.Store(active)
+					if !active {
+						flushAllOutboxes(nc, js, kv)
+					}
 				}
 			}
 		}()
@@ -77,7 +82,7 @@ func Serve(ctx context.Context, nc *nats.Conn, js nats.JetStreamContext, partiti
 					continue
 				}
 				for _, msg := range msgs {
-					processMessage(nc, kv, cache, authToken, debug, &debugMode, msg)
+					processMessage(nc, js, kv, cache, authToken, debug, &debugMode, msg)
 				}
 			}
 		}(sub)
@@ -88,7 +93,7 @@ func Serve(ctx context.Context, nc *nats.Conn, js nats.JetStreamContext, partiti
 	return nil
 }
 
-func processMessage(nc *nats.Conn, kv nats.KeyValue, cache map[string]*cacheEntry, authToken string, debug bool, debugMode *atomic.Bool, msg *nats.Msg) {
+func processMessage(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue, cache map[string]*cacheEntry, authToken string, debug bool, debugMode *atomic.Bool, msg *nats.Msg) {
 	slog.Debug("message received", "body", string(msg.Data))
 
 	replyTo := msg.Header.Get("Resonate-Reply-To")
@@ -146,17 +151,23 @@ func processMessage(nc *nats.Conn, kv nats.KeyValue, cache map[string]*cacheEntr
 		now = time.Now().UnixMilli()
 	}
 
+	// --- retry loop (CAS conflicts only) ---
+	var state *OriginState
+	var revision uint64
+	var resp []byte
+
 	const maxRetries = 5
 	for range maxRetries {
-		state, revision, err := LoadState(kv, cache, origin)
+		var err error
+		state, revision, err = LoadState(kv, cache, origin)
 		if err != nil {
 			msg.Nak()
 			return
 		}
 
-		resp := Dispatch(state, &req, kv, now, debug)
+		resp = Dispatch(state, &req, kv, now, debug)
 
-		_, err = SaveState(kv, cache, origin, state, revision)
+		revision, err = SaveState(kv, cache, origin, state, revision)
 		if errors.Is(err, ErrCASConflict) {
 			delete(cache, origin)
 			continue
@@ -165,18 +176,101 @@ func processMessage(nc *nats.Conn, kv nats.KeyValue, cache map[string]*cacheEntr
 			msg.Nak()
 			return
 		}
-
-		if err := nc.Publish(replyTo, resp); err != nil {
-			slog.Error("publish", "err", err)
-		}
-		msg.Ack()
-
-		// Evict cache entry when root promise settles to bound memory.
-		if p, ok := state.Promises[origin]; ok && p.IsSettled() {
-			delete(cache, origin)
-		}
+		break
+	}
+	if state == nil {
+		msg.Nak()
 		return
 	}
 
-	msg.Nak()
+	// --- outbox flush (outside retry loop) ---
+	if !debugMode.Load() {
+		if err := publishOutbox(nc, js, state.Messages); err != nil {
+			slog.Error("publishOutbox", "err", err)
+			msg.Nak()
+			return
+		}
+		state.Messages = []OutgoingMessage{}
+		var err error
+		revision, err = SaveState(kv, cache, origin, state, revision)
+		if err != nil {
+			slog.Error("SaveState (clear outbox)", "err", err)
+			msg.Nak()
+			return
+		}
+		_ = revision
+	}
+
+	// --- respond and ack ---
+	if err := nc.Publish(replyTo, resp); err != nil {
+		slog.Error("publish", "err", err)
+	}
+	msg.Ack()
+
+	// Evict cache entry when root promise settles to bound memory.
+	if p, ok := state.Promises[origin]; ok && p.IsSettled() {
+		delete(cache, origin)
+	}
+}
+
+// flushAllOutboxes sweeps every origin in the KV store and publishes any accumulated
+// outbox messages. Called in the watcher goroutine when debug mode is deactivated.
+// Errors are logged and skipped per-origin; dedup IDs make later retries safe.
+func flushAllOutboxes(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue) {
+	keys, err := kv.Keys()
+	if err != nil {
+		slog.Error("flushAllOutboxes: kv keys", "err", err)
+		return
+	}
+	for _, key := range keys {
+		if key == DebugOrigin {
+			continue
+		}
+		origin := kvDecodeKey(key)
+		// Use a fresh cache per origin to bypass any stale per-goroutine cache.
+		tmpCache := make(map[string]*cacheEntry)
+		state, revision, err := LoadState(kv, tmpCache, origin)
+		if err != nil {
+			slog.Error("flushAllOutboxes: LoadState", "origin", origin, "err", err)
+			continue
+		}
+		if len(state.Messages) == 0 {
+			continue
+		}
+		if err := publishOutbox(nc, js, state.Messages); err != nil {
+			slog.Error("flushAllOutboxes: publishOutbox", "origin", origin, "err", err)
+			continue
+		}
+		state.Messages = []OutgoingMessage{}
+		if _, err := SaveState(kv, tmpCache, origin, state, revision); err != nil {
+			slog.Error("flushAllOutboxes: SaveState", "origin", origin, "err", err)
+		}
+	}
+}
+
+// publishOutbox publishes each message in msgs to its target address, setting
+// Nats-Msg-Id for broker-level dedup on JetStream subjects. Returns the first
+// error encountered, leaving remaining messages unpublished.
+func publishOutbox(nc *nats.Conn, js nats.JetStreamContext, msgs []OutgoingMessage) error {
+	for _, m := range msgs {
+		u, err := url.Parse(m.Address)
+		if err != nil || u.Scheme != "nats" || u.Host == "" {
+			slog.Error("publishOutbox: invalid address, skipping", "address", m.Address)
+			continue
+		}
+		subject := u.Host + u.Path
+		msg := nats.NewMsg(subject)
+		msg.Header.Set("Nats-Msg-Id", m.DedupID)
+		msg.Data = m.Message
+		if m.RequireAck {
+			if _, err := js.PublishMsg(msg); err != nil {
+				return err
+			}
+		} else {
+			if err := nc.PublishMsg(msg); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

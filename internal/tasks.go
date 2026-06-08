@@ -2,10 +2,12 @@ package internal
 
 import (
 	"encoding/json"
+	"strconv"
 )
 
-// appendExecuteMsg records an execute message targeting the promise's resonate:target address.
-// If a message for the same address already exists, it is replaced (only the latest execute per address is kept).
+// appendExecuteMsg upserts an execute message for the task into the outbox.
+// Any existing execute message for the same task (any prior version) is replaced so that
+// the outbox always holds the most-recent pending version for a given task.
 func appendExecuteMsg(state *OriginState, task *storedTask) {
 	p, ok := state.Promises[task.ID]
 	if !ok || p.Tags == nil {
@@ -15,18 +17,23 @@ func appendExecuteMsg(state *OriginState, task *storedTask) {
 	if addr == "" {
 		return
 	}
+	dedupID := state.Origin + ":" + task.ID + ":" + strconv.Itoa(task.Version)
 	msg := ExecuteMsg{
 		Kind: "execute",
 		Data: ExecuteMsgData{Task: ExecuteMsgTaskRef{ID: task.ID, Version: task.Version}},
 	}
 	b, _ := json.Marshal(msg)
+	outgoing := OutgoingMessage{Address: addr, Message: b, DedupID: dedupID, RequireAck: false}
+
+	// Upsert: replace any existing execute message for this task (same origin+taskID prefix).
+	prefix := state.Origin + ":" + task.ID + ":"
 	for i, m := range state.Messages {
-		if m.Address == addr {
-			state.Messages[i] = OutgoingMessage{Address: addr, Message: b}
+		if len(m.DedupID) > len(prefix) && m.DedupID[:len(prefix)] == prefix {
+			state.Messages[i] = outgoing
 			return
 		}
 	}
-	state.Messages = append(state.Messages, OutgoingMessage{Address: addr, Message: b})
+	state.Messages = append(state.Messages, outgoing)
 }
 
 // preloadPromises returns all promises sharing the same resonate:branch as the task's promise,
@@ -136,7 +143,7 @@ func handleTaskCreate(state *OriginState, head *RequestHead, data *TaskCreateDat
 	}
 
 	// Task does not exist: create promise + task atomically (rows 7–8).
-	sp, _ := applyPromiseCreate(state, &actionData, now, now)
+	sp, _, _ := applyPromiseCreate(state, &actionData, now, now)
 
 	ttl := data.TTL
 	pid := data.PID
@@ -371,12 +378,11 @@ func handleTaskFence(state *OriginState, head *RequestHead, data *TaskFenceData,
 		if err := json.Unmarshal(actionReq.Data, &actionData); err != nil {
 			return Response("task.fence", head.CorrID, 400, "bad action data")
 		}
-		var existed bool
-		actionPromise, existed = applyPromiseCreate(state, &actionData, now, now)
-		if !existed {
-			if task, ok := state.Tasks[actionData.ID]; ok && task.State == "pending" {
-				appendExecuteMsg(state, task)
-			}
+		var childTask *storedTask
+		var created bool
+		actionPromise, childTask, created = applyPromiseCreate(state, &actionData, now, now)
+		if created && childTask != nil && childTask.State == "pending" {
+			appendExecuteMsg(state, childTask)
 		}
 		actionStatus = 200
 
