@@ -1,9 +1,12 @@
 package internal
 
 import (
+	"context"
+	"encoding/base64"
 	"fmt"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 const (
@@ -14,30 +17,29 @@ const (
 	DebugOrigin   = "_debug"
 )
 
-func EnsureStream(js nats.JetStreamContext, partitions int) error {
+func EnsureStream(nc *nats.Conn, partitions int) error {
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return fmt.Errorf("jetstream: %w", err)
+	}
+
 	transform := fmt.Sprintf("%s.*", SubjectPrefix)
 	destination := fmt.Sprintf("%s.{{partition(%d,1)}}", SubjectPrefix, partitions)
 
-	cfg := &nats.StreamConfig{
-		Name:     StreamName,
-		Subjects: []string{transform},
-		SubjectTransform: &nats.SubjectTransformConfig{
+	cfg := jetstream.StreamConfig{
+		Name:              StreamName,
+		Subjects:          []string{transform, "resonate.timeouts.>"},
+		AllowMsgSchedules: true,
+		SubjectTransform: &jetstream.SubjectTransformConfig{
 			Source:      transform,
 			Destination: destination,
 		},
 	}
 
-	_, err := js.StreamInfo(StreamName)
-	if err == nats.ErrStreamNotFound {
-		_, err = js.AddStream(cfg)
-		return err
+	if _, err := js.CreateOrUpdateStream(context.Background(), cfg); err != nil {
+		return fmt.Errorf("create or update stream: %w", err)
 	}
-	if err != nil {
-		return err
-	}
-
-	_, err = js.UpdateStream(cfg)
-	return err
+	return nil
 }
 
 // Subscribe creates one pull subscription per entry in partitions.
@@ -70,4 +72,18 @@ func EnsureKV(js nats.JetStreamContext) (nats.KeyValue, error) {
 		return js.CreateKeyValue(&nats.KeyValueConfig{Bucket: KVBucket})
 	}
 	return kv, err
+}
+
+// ---- timeout subject helpers ----
+
+func promiseTimeoutSubject(promiseID string) string {
+	return "resonate.timeouts.promise." + base64.URLEncoding.EncodeToString([]byte(promiseID))
+}
+
+func taskTimeoutSubject(taskID string) string {
+	return "resonate.timeouts.task." + base64.URLEncoding.EncodeToString([]byte(taskID))
+}
+
+func scheduleTimeoutSubject(scheduleID string) string {
+	return "resonate.timeouts.schedule." + base64.URLEncoding.EncodeToString([]byte(scheduleID))
 }

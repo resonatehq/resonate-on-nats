@@ -10,7 +10,7 @@ import (
 // appropriate handler and returns the serialized response.
 // kv is required only for debug.* request kinds; it may be nil otherwise.
 // When debug is false, debug.* request kinds return 501.
-func Dispatch(state *OriginState, req *RawRequest, kv nats.KeyValue, now int64, debug bool) []byte {
+func Dispatch(state *OriginState, req *RawRequest, headers nats.Header, kv nats.KeyValue, now int64, debug bool) []byte {
 	if state != nil {
 		applyTimeouts(state, now)
 	}
@@ -261,6 +261,13 @@ func Dispatch(state *OriginState, req *RawRequest, kv nats.KeyValue, now int64, 
 		}
 		return handleTaskHeartbeat(state, &req.Head, &data, now)
 
+	case "task.timeout":
+		var data TaskTimeoutData
+		if err := json.Unmarshal(req.Data, &data); err != nil {
+			return nil
+		}
+		return handleTaskTimeout(state, &req.Head, &data, now)
+
 	case "schedule.get":
 		var data ScheduleGetData
 		if err := json.Unmarshal(req.Data, &data); err != nil {
@@ -290,6 +297,17 @@ func Dispatch(state *OriginState, req *RawRequest, kv nats.KeyValue, now int64, 
 			return Response(kind, corrID, 400, "bad request")
 		}
 		return handleScheduleDelete(state, &req.Head, &data, now)
+
+	case "schedule.timeout":
+		var data ScheduleTimeoutData
+		if err := json.Unmarshal(req.Data, &data); err != nil {
+			return nil
+		}
+		return handleScheduleTimeout(state, &req.Head, &data, headers.Get("Nats-Schedule-Next"), now)
+
+	case "promise.timeout":
+		// applyTimeouts already handled expiry; nothing more to do.
+		return nil
 
 	case "debug.start":
 		if !debug {

@@ -2,12 +2,33 @@ package internal
 
 import (
 	"encoding/json"
-	"strconv"
+	"time"
 )
 
-// appendExecuteMsg upserts an execute message for the task into the outbox.
-// Any existing execute message for the same task (any prior version) is replaced so that
-// the outbox always holds the most-recent pending version for a given task.
+// upsertTimeout replaces any existing timeout with the same subject, or appends if none exists.
+func upsertTimeout(state *OriginState, t OutgoingTimeout) {
+	for i, existing := range state.Timeouts {
+		if existing.Subject == t.Subject {
+			state.Timeouts[i] = t
+			return
+		}
+	}
+	state.Timeouts = append(state.Timeouts, t)
+}
+
+// upsertMessage replaces any existing message with the same key, or appends if none exists.
+func upsertMessage(state *OriginState, key, address string, message json.RawMessage) {
+	for i, m := range state.Messages {
+		if m.Key == key {
+			state.Messages[i] = OutgoingMessage{Key: key, Address: address, Message: message}
+			return
+		}
+	}
+	state.Messages = append(state.Messages, OutgoingMessage{Key: key, Address: address, Message: message})
+}
+
+// appendExecuteMsg upserts an execute message for the task into the outbox, replacing any
+// prior execute message for the same task (keyed by task ID).
 func appendExecuteMsg(state *OriginState, task *storedTask) {
 	p, ok := state.Promises[task.ID]
 	if !ok || p.Tags == nil {
@@ -17,23 +38,66 @@ func appendExecuteMsg(state *OriginState, task *storedTask) {
 	if addr == "" {
 		return
 	}
-	dedupID := state.Origin + ":" + task.ID + ":" + strconv.Itoa(task.Version)
 	msg := ExecuteMsg{
 		Kind: "execute",
 		Data: ExecuteMsgData{Task: ExecuteMsgTaskRef{ID: task.ID, Version: task.Version}},
 	}
 	b, _ := json.Marshal(msg)
-	outgoing := OutgoingMessage{Address: addr, Message: b, DedupID: dedupID, RequireAck: false}
+	upsertMessage(state, "execute:"+task.ID, addr, b)
+}
 
-	// Upsert: replace any existing execute message for this task (same origin+taskID prefix).
-	prefix := state.Origin + ":" + task.ID + ":"
-	for i, m := range state.Messages {
-		if len(m.DedupID) > len(prefix) && m.DedupID[:len(prefix)] == prefix {
-			state.Messages[i] = outgoing
-			return
-		}
+// appendUnblockMsg upserts an unblock message for a single listener address.
+func appendUnblockMsg(state *OriginState, sp *storedPromise, addr string) {
+	msg := UnblockMsg{
+		Kind: "unblock",
+		Data: UnblockMsgData{Promise: sp.toPromise()},
 	}
-	state.Messages = append(state.Messages, outgoing)
+	b, _ := json.Marshal(msg)
+	upsertMessage(state, "unblock:"+sp.ID+":"+addr, addr, b)
+}
+
+// appendTaskTimeout registers a JetStream @at schedule for the task's timeout.
+func appendTaskTimeout(state *OriginState, task *storedTask, timeoutType int) {
+	if task.TimeoutAt == nil {
+		return
+	}
+	subject := taskTimeoutSubject(task.ID)
+	scheduleAt := "@at " + time.UnixMilli(*task.TimeoutAt).UTC().Format(time.RFC3339)
+	target := SubjectPrefix + "." + state.Origin
+
+	type taskTimeoutMsg struct {
+		Kind string          `json:"kind"`
+		Head RequestHead     `json:"head"`
+		Data TaskTimeoutData `json:"data"`
+	}
+	msg := taskTimeoutMsg{
+		Kind: "task.timeout",
+		Head: RequestHead{CorrID: newCorrID(), Version: Version, Origin: state.Origin},
+		Data: TaskTimeoutData{
+			ID:        task.ID,
+			Version:   task.Version,
+			Type:      timeoutType,
+			TimeoutAt: *task.TimeoutAt,
+		},
+	}
+	b, _ := json.Marshal(msg)
+
+	upsertTimeout(state, OutgoingTimeout{
+		Op:         "publish",
+		Subject:    subject,
+		ScheduleAt: scheduleAt,
+		Target:     target,
+		Headers:    map[string]string{"Resonate-Reply-To": "resonate.internal.noreply"},
+		Message:    b,
+	})
+}
+
+// purgeTaskTimeout cancels any pending task timeout schedule.
+func purgeTaskTimeout(state *OriginState, taskID string) {
+	upsertTimeout(state, OutgoingTimeout{
+		Op:      "purge",
+		Subject: taskTimeoutSubject(taskID),
+	})
 }
 
 // preloadPromises returns all promises sharing the same resonate:branch as the task's promise,
@@ -115,6 +179,7 @@ func handleTaskCreate(state *OriginState, head *RequestHead, data *TaskCreateDat
 		switch task.State {
 		case "pending":
 			// Row 10: re-acquire the pending task.
+			purgeTaskTimeout(state, task.ID)
 			task.State = "acquired"
 			task.Version++
 			task.Resumes = []string{}
@@ -124,6 +189,7 @@ func handleTaskCreate(state *OriginState, head *RequestHead, data *TaskCreateDat
 			task.PID = &pid
 			expiresAt := now + data.TTL
 			task.TimeoutAt = &expiresAt
+			appendTaskTimeout(state, task, TaskTimeoutTypeLease)
 			return Response("task.create", head.CorrID, 200, taskWithPreload{
 				Task:    task.toTask(),
 				Promise: state.Promises[taskID].toPromise(),
@@ -161,6 +227,7 @@ func handleTaskCreate(state *OriginState, head *RequestHead, data *TaskCreateDat
 			TimeoutAt: &expiresAt,
 		}
 		state.Tasks[taskID] = task
+		appendTaskTimeout(state, task, TaskTimeoutTypeLease)
 		return Response("task.create", head.CorrID, 200, taskWithPreload{
 			Task:    task.toTask(),
 			Promise: sp.toPromise(),
@@ -193,6 +260,7 @@ func handleTaskAcquire(state *OriginState, head *RequestHead, data *TaskAcquireD
 	if task.State != "pending" || task.Version != *data.Version {
 		return Response("task.acquire", head.CorrID, 409, "conflict")
 	}
+	purgeTaskTimeout(state, task.ID)
 	task.State = "acquired"
 	task.Version++
 	task.Resumes = []string{}
@@ -202,6 +270,7 @@ func handleTaskAcquire(state *OriginState, head *RequestHead, data *TaskAcquireD
 	task.PID = &pid
 	expiresAt := now + data.TTL
 	task.TimeoutAt = &expiresAt
+	appendTaskTimeout(state, task, TaskTimeoutTypeLease)
 	return Response("task.acquire", head.CorrID, 200, taskWithPreload{
 		Task:    task.toTask(),
 		Promise: state.Promises[data.ID].toPromise(),
@@ -225,6 +294,7 @@ func handleTaskRelease(state *OriginState, head *RequestHead, data *TaskReleaseD
 	expiresAt := now + TaskRetryTTL
 	task.TimeoutAt = &expiresAt
 	appendExecuteMsg(state, task)
+	appendTaskTimeout(state, task, TaskTimeoutTypeRetry)
 	return Response("task.release", head.CorrID, 200, struct{}{})
 }
 
@@ -280,6 +350,7 @@ func handleTaskSuspend(state *OriginState, head *RequestHead, data *TaskSuspendD
 	task.PID = nil
 	task.Resumes = []string{}
 	task.TimeoutAt = nil
+	purgeTaskTimeout(state, task.ID)
 	return Response("task.suspend", head.CorrID, 200, struct{}{})
 }
 
@@ -298,6 +369,7 @@ func handleTaskHalt(state *OriginState, head *RequestHead, data *TaskHaltData, _
 	task.TTL = nil
 	task.PID = nil
 	task.TimeoutAt = nil
+	purgeTaskTimeout(state, task.ID)
 	return Response("task.halt", head.CorrID, 200, struct{}{})
 }
 
@@ -315,6 +387,7 @@ func handleTaskContinue(state *OriginState, head *RequestHead, data *TaskContinu
 	expiresAt := now + TaskRetryTTL
 	task.TimeoutAt = &expiresAt
 	appendExecuteMsg(state, task)
+	appendTaskTimeout(state, task, TaskTimeoutTypeRetry)
 	return Response("task.continue", head.CorrID, 200, struct{}{})
 }
 
@@ -345,6 +418,7 @@ func handleTaskFulfill(state *OriginState, head *RequestHead, data *TaskFulfillD
 	task.PID = nil
 	task.Resumes = []string{}
 	task.TimeoutAt = nil
+	purgeTaskTimeout(state, task.ID)
 
 	status, sp := applyPromiseSettle(state, &actionData, now)
 	if status == 404 {
@@ -423,8 +497,41 @@ func handleTaskHeartbeat(state *OriginState, head *RequestHead, data *TaskHeartb
 		if task.State == "acquired" && task.Version == item.Version && task.TTL != nil {
 			expiresAt := now + *task.TTL
 			task.TimeoutAt = &expiresAt
+			appendTaskTimeout(state, task, TaskTimeoutTypeLease)
 		}
 		// All other cases are no-ops (rows 80–81, 83–88).
 	}
 	return Response("task.heartbeat", head.CorrID, 200, struct{}{})
+}
+
+// handleTaskTimeout handles proactive task timeout delivery from the JetStream scheduler.
+func handleTaskTimeout(state *OriginState, head *RequestHead, data *TaskTimeoutData, now int64) []byte {
+	task, ok := state.Tasks[data.ID]
+	if !ok {
+		return nil
+	}
+
+	switch data.Type {
+	case TaskTimeoutTypeRetry:
+		if task.State != "pending" || task.Version != data.Version || task.TimeoutAt == nil || *task.TimeoutAt != data.TimeoutAt {
+			return nil
+		}
+		expiresAt := now + TaskRetryTTL
+		task.TimeoutAt = &expiresAt
+		appendExecuteMsg(state, task)
+		appendTaskTimeout(state, task, TaskTimeoutTypeRetry)
+
+	case TaskTimeoutTypeLease:
+		if task.State != "acquired" || task.Version != data.Version || task.TimeoutAt == nil || *task.TimeoutAt != data.TimeoutAt {
+			return nil
+		}
+		task.State = "pending"
+		task.TTL = nil
+		task.PID = nil
+		expiresAt := now + TaskRetryTTL
+		task.TimeoutAt = &expiresAt
+		appendExecuteMsg(state, task)
+		appendTaskTimeout(state, task, TaskTimeoutTypeRetry)
+	}
+	return nil
 }

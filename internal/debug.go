@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -131,122 +132,128 @@ func handleDebugTick(kv nats.KeyValue, head *RequestHead, data *DebugTickData) [
 		}
 		initOriginState(&state)
 
-		changed := false
-
-		// Apply promise timeouts: expire pending promises whose timeoutAt <= t.
+		// Promise timeouts: one Dispatch call suffices — applyTimeouts (called at the
+		// top of every Dispatch invocation) expires all pending promises with
+		// TimeoutAt <= t in a single sweep.
 		for _, sp := range state.Promises {
-			if !sp.IsPending() || t < sp.TimeoutAt {
-				continue
+			if sp.IsPending() && sp.TimeoutAt <= t {
+				reqData, _ := json.Marshal(PromiseTimeoutData{ID: sp.ID, TimeoutAt: sp.TimeoutAt})
+				req := &RawRequest{
+					Kind: "promise.timeout",
+					Head: RequestHead{CorrID: newCorrID(), Version: Version, Origin: state.Origin},
+					Data: reqData,
+				}
+				Dispatch(&state, req, nil, kv, t, true)
+				break
 			}
-			newState := "rejected_timedout"
-			if sp.IsTimer() {
-				newState = "resolved"
-			}
-			settlePromise(&state, sp, newState, Value{}, sp.TimeoutAt)
-			changed = true
 		}
 
-		// Apply task timeouts: lease expiry (acquired) and retry expiry (pending).
+		// Task timeouts: synthesize a task.timeout request from each task whose
+		// TimeoutAt <= t. Type is derived from task.State; handleTaskTimeout's fence
+		// checks (version + timeoutAt) ensure stale dispatches are no-ops.
 		for _, task := range state.Tasks {
 			if task.TimeoutAt == nil || *task.TimeoutAt > t {
 				continue
 			}
-			retryExpiry := t + TaskRetryTTL
+			var timeoutType int
 			switch task.State {
-			case "acquired":
-				task.State = "pending"
-				task.TTL = nil
-				task.PID = nil
-				task.TimeoutAt = &retryExpiry
-				appendExecuteMsg(&state, task)
-				changed = true
 			case "pending":
-				task.TimeoutAt = &retryExpiry
-				appendExecuteMsg(&state, task)
-				changed = true
+				timeoutType = TaskTimeoutTypeRetry
+			case "acquired":
+				timeoutType = TaskTimeoutTypeLease
 			default:
-				task.TimeoutAt = nil
-				changed = true
-			}
-		}
-
-		// Fire scheduled runs whose NextRunAt <= t.
-		for _, s := range state.Schedules {
-			if s.NextRunAt > t {
 				continue
 			}
-			sched, err := parseCron(s.Cron)
+			reqData, _ := json.Marshal(TaskTimeoutData{
+				ID:        task.ID,
+				Version:   task.Version,
+				Type:      timeoutType,
+				TimeoutAt: *task.TimeoutAt,
+			})
+			req := &RawRequest{
+				Kind: "task.timeout",
+				Head: RequestHead{CorrID: newCorrID(), Version: Version, Origin: state.Origin},
+				Data: reqData,
+			}
+			Dispatch(&state, req, nil, kv, t, true)
+		}
+
+		// Schedule timeouts: compute scheduleNext the same way NATS would, inject it as
+		// a header, and route through the normal schedule.timeout Dispatch path.
+		// Loop for catch-up: one Dispatch call per missed cron slot.
+		for _, ss := range state.Schedules {
+			sched, err := parseCron(ss.Cron)
 			if err != nil {
 				continue
 			}
-			for s.NextRunAt <= t {
-				firedAt := s.NextRunAt
-				promiseID := evalPromiseID(s.PromiseID, s.ID, firedAt)
-				tags := make(map[string]string, len(s.PromiseTags)+5)
-				for k, v := range s.PromiseTags {
-					tags[k] = v
-				}
-				tags["resonate:origin"] = promiseID
-				tags["resonate:branch"] = promiseID
-				tags["resonate:parent"] = promiseID
-				tags["resonate:prefix"] = promiseID
-				tags["resonate:schedule"] = s.ID
-				timeout := firedAt + s.PromiseTimeout
-				pd := &PromiseCreateData{
-					ID:        promiseID,
-					Param:     s.PromiseParam,
-					Tags:      tags,
-					TimeoutAt: &timeout,
-				}
+			for ss.NextRunAt <= t {
+				next := sched.Next(time.UnixMilli(ss.NextRunAt))
 
-				// Store the promise in its own origin partition (keyed by promiseID),
-				// not in the schedule's partition.
-				var pState OriginState
-				var pRevision uint64
-				pEntry, pErr := kv.Get(kvKey(promiseID))
-				if errors.Is(pErr, nats.ErrKeyNotFound) {
-					pState = *newOriginState(promiseID)
-				} else if pErr == nil {
-					if err := json.Unmarshal(pEntry.Value(), &pState); err == nil {
-						initOriginState(&pState)
-						pRevision = pEntry.Revision()
-					} else {
-						pState = *newOriginState(promiseID)
-					}
+				reqData, _ := json.Marshal(ScheduleTimeoutData{ID: ss.ID, Token: ss.Token})
+				req := &RawRequest{
+					Kind: "schedule.timeout",
+					Head: RequestHead{CorrID: newCorrID(), Version: Version, Origin: state.Origin},
+					Data: reqData,
 				}
-				_, task, created := applyPromiseCreate(&pState, pd, firedAt, t)
-				if created && task != nil && task.State == "pending" {
-					appendExecuteMsg(&pState, task)
-				}
-				if pData, err := json.Marshal(&pState); err == nil {
-					if pRevision == 0 {
-						kv.Create(kvKey(promiseID), pData) //nolint
-					} else {
-						kv.Update(kvKey(promiseID), pData, pRevision) //nolint
-					}
-				}
+				headers := nats.Header{}
+				headers.Set("Nats-Schedule-Next", next.UTC().Format(time.RFC3339))
 
-				lastFiredAt := firedAt
-				s.LastRunAt = &lastFiredAt
-				s.NextRunAt = sched.Next(time.UnixMilli(firedAt)).UnixMilli()
-				changed = true
+				Dispatch(&state, req, headers, kv, t, true)
 			}
 		}
 
-		if !changed {
-			continue
+		// Flush schedule-fired promise.create outgoing messages to their target origin
+		// partitions. In the real system publishMessages + processMessage handles this
+		// over NATS; here we apply them synchronously via applyToOriginKV.
+		// Non-promise.create messages (task execute, unblock, etc.) are left intact.
+		remaining := state.Messages[:0]
+		for _, msg := range state.Messages {
+			var req RawRequest
+			if err := json.Unmarshal(msg.Message, &req); err != nil || req.Kind != "promise.create" {
+				remaining = append(remaining, msg)
+				continue
+			}
+			applyToOriginKV(kv, req, t)
 		}
+		state.Messages = remaining
 
 		newData, err := json.Marshal(&state)
 		if err != nil {
 			return Response("debug.tick", head.CorrID, 500, fmt.Sprintf("marshal %s: %s", key, err))
 		}
-		// Best-effort CAS write; skip on conflict (debug ops are test-context only).
 		kv.Update(key, newData, entry.Revision()) //nolint
 	}
 
 	// Actions are vestigial — the protocol still types them but callers no longer consume them.
 	return Response("debug.tick", head.CorrID, 200, []DebugTickAction{})
+}
+
+// applyToOriginKV loads the origin named in req.Head.Origin, dispatches req against it,
+// and persists the result. Used by handleDebugTick to apply schedule-fired promise.create
+// messages synchronously without going through NATS.
+func applyToOriginKV(kv nats.KeyValue, req RawRequest, now int64) {
+	origin := req.Head.Origin
+	if origin == "" {
+		return
+	}
+	if req.Head.DebugTime != nil {
+		now = *req.Head.DebugTime
+	}
+	tmpCache := make(map[string]*cacheEntry)
+	pState, pRevision, err := LoadState(kv, tmpCache, origin)
+	if err != nil {
+		return
+	}
+	Dispatch(pState, &req, nil, kv, now, true)
+	data, err := json.Marshal(pState)
+	if err != nil {
+		return
+	}
+	if pRevision == 0 {
+		kv.Create(kvKey(origin), data) //nolint
+	} else {
+		kv.Update(kvKey(origin), data, pRevision) //nolint
+	}
 }
 
 func handleDebugSnap(kv nats.KeyValue, head *RequestHead) []byte {
@@ -289,13 +296,6 @@ func handleDebugSnap(kv nats.KeyValue, head *RequestHead) []byte {
 
 		for _, sp := range state.Promises {
 			snap.Promises = append(snap.Promises, promiseSnap{Promise: *sp.toPromise(), Origin: origin})
-			if sp.IsPending() {
-				snap.PromiseTimeouts = append(snap.PromiseTimeouts, promiseTimeoutSnap{
-					ID:      sp.ID,
-					Timeout: sp.TimeoutAt,
-					Origin:  origin,
-				})
-			}
 		}
 
 		for awaited, awaiters := range state.Callbacks {
@@ -322,29 +322,57 @@ func handleDebugSnap(kv nats.KeyValue, head *RequestHead) []byte {
 			snap.Tasks = append(snap.Tasks, taskSnap{Task: *st.toTask(), Origin: origin})
 		}
 
-		for _, task := range state.Tasks {
-			if task.TimeoutAt == nil {
-				continue
-			}
-			timeoutType := TaskTimeoutTypeRetry
-			if task.State == "acquired" {
-				timeoutType = TaskTimeoutTypeLease
-			}
-			snap.TaskTimeouts = append(snap.TaskTimeouts, taskTimeoutSnap{
-				ID:      task.ID,
-				Type:    timeoutType,
-				Timeout: *task.TimeoutAt,
-				Origin:  origin,
-			})
-		}
-
 		for _, ss := range state.Schedules {
 			snap.Schedules = append(snap.Schedules, scheduleSnap{Schedule: *ss.toSchedule(), Origin: origin})
-			snap.ScheduleTimeouts = append(snap.ScheduleTimeouts, scheduleTimeoutSnap{
-				ID:      ss.ID,
-				Timeout: ss.NextRunAt,
-				Origin:  origin,
-			})
+		}
+
+		for _, to := range state.Timeouts {
+			if to.Op != "publish" {
+				continue
+			}
+			switch {
+			case strings.HasPrefix(to.Subject, "resonate.timeouts.promise."):
+				var wrapper struct {
+					Data PromiseTimeoutData `json:"data"`
+				}
+				if err := json.Unmarshal(to.Message, &wrapper); err != nil {
+					continue
+				}
+				snap.PromiseTimeouts = append(snap.PromiseTimeouts, promiseTimeoutSnap{
+					ID:      wrapper.Data.ID,
+					Timeout: wrapper.Data.TimeoutAt,
+					Origin:  origin,
+				})
+			case strings.HasPrefix(to.Subject, "resonate.timeouts.task."):
+				var wrapper struct {
+					Data TaskTimeoutData `json:"data"`
+				}
+				if err := json.Unmarshal(to.Message, &wrapper); err != nil {
+					continue
+				}
+				snap.TaskTimeouts = append(snap.TaskTimeouts, taskTimeoutSnap{
+					ID:      wrapper.Data.ID,
+					Type:    wrapper.Data.Type,
+					Timeout: wrapper.Data.TimeoutAt,
+					Origin:  origin,
+				})
+			case strings.HasPrefix(to.Subject, "resonate.timeouts.schedule."):
+				var wrapper struct {
+					Data ScheduleTimeoutData `json:"data"`
+				}
+				if err := json.Unmarshal(to.Message, &wrapper); err != nil {
+					continue
+				}
+				ss, ok := state.Schedules[wrapper.Data.ID]
+				if !ok {
+					continue
+				}
+				snap.ScheduleTimeouts = append(snap.ScheduleTimeouts, scheduleTimeoutSnap{
+					ID:      wrapper.Data.ID,
+					Timeout: ss.NextRunAt,
+					Origin:  origin,
+				})
+			}
 		}
 
 		for _, msg := range state.Messages {
@@ -377,5 +405,8 @@ func initOriginState(s *OriginState) {
 	}
 	if s.Messages == nil {
 		s.Messages = []OutgoingMessage{}
+	}
+	if s.Timeouts == nil {
+		s.Timeouts = []OutgoingTimeout{}
 	}
 }

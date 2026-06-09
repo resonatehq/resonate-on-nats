@@ -94,6 +94,7 @@ type storedSchedule struct {
 	CreatedAt      int64             `json:"createdAt"`
 	NextRunAt      int64             `json:"nextRunAt"`
 	LastRunAt      *int64            `json:"lastRunAt,omitempty"`
+	Token          string            `json:"token"` // guards against delete+recreate races
 }
 
 func (ss *storedSchedule) toSchedule() *Schedule {
@@ -117,7 +118,8 @@ type OriginState struct {
 	Schedules map[string]*storedSchedule `json:"schedules"`
 	Callbacks map[string][]string        `json:"callbacks"` // promise ID → awaiter promise IDs
 	Listeners map[string][]string        `json:"listeners"` // promise ID → listener addresses
-	Messages  []OutgoingMessage          `json:"messages"`  // outgoing execute/unblock messages
+	Messages  []OutgoingMessage          `json:"messages"`  // outgoing NATS messages (execute, unblock, schedule-fire)
+	Timeouts  []OutgoingTimeout          `json:"timeouts"`  // outgoing JetStream scheduled messages
 }
 
 func newOriginState(origin string) *OriginState {
@@ -129,6 +131,7 @@ func newOriginState(origin string) *OriginState {
 		Callbacks: make(map[string][]string),
 		Listeners: make(map[string][]string),
 		Messages:  []OutgoingMessage{},
+		Timeouts:  []OutgoingTimeout{},
 	}
 }
 
@@ -175,6 +178,9 @@ func LoadState(kv nats.KeyValue, cache map[string]*cacheEntry, origin string) (*
 	}
 	if state.Messages == nil {
 		state.Messages = []OutgoingMessage{}
+	}
+	if state.Timeouts == nil {
+		state.Timeouts = []OutgoingTimeout{}
 	}
 
 	state.Origin = origin

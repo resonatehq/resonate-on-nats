@@ -1,6 +1,9 @@
 package internal
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"time"
+)
 
 type promiseData struct {
 	Promise *Promise `json:"promise,omitempty"`
@@ -28,6 +31,9 @@ func settlePromise(state *OriginState, sp *storedPromise, newState string, value
 	sp.Value = value
 	sp.SettledAt = &settled
 
+	// Cancel the promise timeout schedule since the promise is now settled.
+	purgePromiseTimeout(state, sp.ID)
+
 	// EnqueueSettle: fulfill the associated task if the promise had a target address.
 	if sp.HasTarget() {
 		if task, ok := state.Tasks[sp.ID]; ok && task.State != "fulfilled" {
@@ -35,6 +41,7 @@ func settlePromise(state *OriginState, sp *storedPromise, newState string, value
 			task.TTL = nil
 			task.PID = nil
 			task.TimeoutAt = nil
+			purgeTaskTimeout(state, task.ID)
 			// Remove the task from all callback lists it registered as an awaiter.
 			for depID, awaiters := range state.Callbacks {
 				filtered := awaiters[:0]
@@ -62,6 +69,7 @@ func settlePromise(state *OriginState, sp *storedPromise, newState string, value
 				expiresAt := now + TaskRetryTTL
 				task.TimeoutAt = &expiresAt
 				appendExecuteMsg(state, task)
+				appendTaskTimeout(state, task, TaskTimeoutTypeRetry)
 			}
 		}
 	}
@@ -69,26 +77,48 @@ func settlePromise(state *OriginState, sp *storedPromise, newState string, value
 
 	// Send(Unblock): upsert UnblockMsg for each listener address.
 	for _, addr := range state.Listeners[sp.ID] {
-		dedupID := state.Origin + ":" + sp.ID + ":" + addr
-		msg := UnblockMsg{
-			Kind: "unblock",
-			Data: UnblockMsgData{Promise: sp.toPromise()},
-		}
-		b, _ := json.Marshal(msg)
-		outgoing := OutgoingMessage{Address: addr, Message: b, DedupID: dedupID, RequireAck: false}
-		upserted := false
-		for i, m := range state.Messages {
-			if m.DedupID == dedupID {
-				state.Messages[i] = outgoing
-				upserted = true
-				break
-			}
-		}
-		if !upserted {
-			state.Messages = append(state.Messages, outgoing)
-		}
+		appendUnblockMsg(state, sp, addr)
 	}
 	delete(state.Listeners, sp.ID)
+}
+
+// appendPromiseTimeout registers a JetStream @at schedule for the promise's timeout.
+func appendPromiseTimeout(state *OriginState, sp *storedPromise) {
+	subject := promiseTimeoutSubject(sp.ID)
+	scheduleAt := "@at " + time.UnixMilli(sp.TimeoutAt).UTC().Format(time.RFC3339)
+	target := SubjectPrefix + "." + state.Origin
+
+	type promiseTimeoutMsg struct {
+		Kind string             `json:"kind"`
+		Head RequestHead        `json:"head"`
+		Data PromiseTimeoutData `json:"data"`
+	}
+	msg := promiseTimeoutMsg{
+		Kind: "promise.timeout",
+		Head: RequestHead{CorrID: newCorrID(), Version: Version, Origin: state.Origin},
+		Data: PromiseTimeoutData{
+			ID:        sp.ID,
+			TimeoutAt: sp.TimeoutAt,
+		},
+	}
+	b, _ := json.Marshal(msg)
+
+	upsertTimeout(state, OutgoingTimeout{
+		Op:         "publish",
+		Subject:    subject,
+		ScheduleAt: scheduleAt,
+		Target:     target,
+		Headers:    map[string]string{"Resonate-Reply-To": "resonate.internal.noreply"},
+		Message:    b,
+	})
+}
+
+// purgePromiseTimeout cancels any pending promise timeout schedule.
+func purgePromiseTimeout(state *OriginState, promiseID string) {
+	upsertTimeout(state, OutgoingTimeout{
+		Op:      "purge",
+		Subject: promiseTimeoutSubject(promiseID),
+	})
 }
 
 func handlePromiseGet(state *OriginState, head *RequestHead, data *PromiseGetData, _ int64) []byte {
@@ -134,6 +164,7 @@ func applyPromiseCreate(state *OriginState, data *PromiseCreateData, createdAt, 
 			CreatedAt: createdAt,
 		}
 		state.Promises[data.ID] = sp
+		appendPromiseTimeout(state, sp)
 		if hasTarget {
 			_ = isTimer
 			expiresAt := now + TaskRetryTTL
@@ -145,6 +176,7 @@ func applyPromiseCreate(state *OriginState, data *PromiseCreateData, createdAt, 
 				TimeoutAt: &expiresAt,
 			}
 			state.Tasks[data.ID] = st
+			appendTaskTimeout(state, st, TaskTimeoutTypeRetry)
 			return sp, st, true
 		}
 		return sp, nil, true

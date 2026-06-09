@@ -165,7 +165,7 @@ func processMessage(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue, c
 			return
 		}
 
-		resp = Dispatch(state, &req, kv, now, debug)
+		resp = Dispatch(state, &req, msg.Header, kv, now, debug)
 
 		revision, err = SaveState(kv, cache, origin, state, revision)
 		if errors.Is(err, ErrCASConflict) {
@@ -185,12 +185,18 @@ func processMessage(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue, c
 
 	// --- outbox flush (outside retry loop) ---
 	if !debugMode.Load() {
-		if err := publishOutbox(nc, js, state.Messages); err != nil {
-			slog.Error("publishOutbox", "err", err)
+		if err := publishMessages(nc, state.Messages); err != nil {
+			slog.Error("publishMessages", "err", err)
+			msg.Nak()
+			return
+		}
+		if err := publishTimeouts(js, state.Timeouts); err != nil {
+			slog.Error("publishTimeouts", "err", err)
 			msg.Nak()
 			return
 		}
 		state.Messages = []OutgoingMessage{}
+		state.Timeouts = []OutgoingTimeout{}
 		var err error
 		revision, err = SaveState(kv, cache, origin, state, revision)
 		if err != nil {
@@ -202,8 +208,10 @@ func processMessage(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue, c
 	}
 
 	// --- respond and ack ---
-	if err := nc.Publish(replyTo, resp); err != nil {
-		slog.Error("publish", "err", err)
+	if resp != nil && replyTo != "" {
+		if err := nc.Publish(replyTo, resp); err != nil {
+			slog.Error("publish", "err", err)
+		}
 	}
 	msg.Ack()
 
@@ -215,7 +223,6 @@ func processMessage(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue, c
 
 // flushAllOutboxes sweeps every origin in the KV store and publishes any accumulated
 // outbox messages. Called in the watcher goroutine when debug mode is deactivated.
-// Errors are logged and skipped per-origin; dedup IDs make later retries safe.
 func flushAllOutboxes(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue) {
 	keys, err := kv.Keys()
 	if err != nil {
@@ -227,48 +234,74 @@ func flushAllOutboxes(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue)
 			continue
 		}
 		origin := kvDecodeKey(key)
-		// Use a fresh cache per origin to bypass any stale per-goroutine cache.
 		tmpCache := make(map[string]*cacheEntry)
 		state, revision, err := LoadState(kv, tmpCache, origin)
 		if err != nil {
 			slog.Error("flushAllOutboxes: LoadState", "origin", origin, "err", err)
 			continue
 		}
-		if len(state.Messages) == 0 {
+		if len(state.Messages) == 0 && len(state.Timeouts) == 0 {
 			continue
 		}
-		if err := publishOutbox(nc, js, state.Messages); err != nil {
-			slog.Error("flushAllOutboxes: publishOutbox", "origin", origin, "err", err)
+		if err := publishMessages(nc, state.Messages); err != nil {
+			slog.Error("flushAllOutboxes: publishMessages", "origin", origin, "err", err)
+			continue
+		}
+		if err := publishTimeouts(js, state.Timeouts); err != nil {
+			slog.Error("flushAllOutboxes: publishTimeouts", "origin", origin, "err", err)
 			continue
 		}
 		state.Messages = []OutgoingMessage{}
+		state.Timeouts = []OutgoingTimeout{}
 		if _, err := SaveState(kv, tmpCache, origin, state, revision); err != nil {
 			slog.Error("flushAllOutboxes: SaveState", "origin", origin, "err", err)
 		}
 	}
 }
 
-// publishOutbox publishes each message in msgs to its target address, setting
-// Nats-Msg-Id for broker-level dedup on JetStream subjects. Returns the first
-// error encountered, leaving remaining messages unpublished.
-func publishOutbox(nc *nats.Conn, js nats.JetStreamContext, msgs []OutgoingMessage) error {
+// publishMessages publishes each message to its target NATS subject.
+// If the address URL contains a "reply" query parameter, it is set as the
+// Resonate-Reply-To header (used for server-internal fire-and-forget messages).
+func publishMessages(nc *nats.Conn, msgs []OutgoingMessage) error {
 	for _, m := range msgs {
 		u, err := url.Parse(m.Address)
 		if err != nil || u.Scheme != "nats" || u.Host == "" {
-			slog.Error("publishOutbox: invalid address, skipping", "address", m.Address)
+			slog.Error("publishMessages: invalid address, skipping", "address", m.Address)
 			continue
 		}
 		subject := u.Host + u.Path
-		msg := nats.NewMsg(subject)
-		msg.Header.Set("Nats-Msg-Id", m.DedupID)
-		msg.Data = m.Message
-		if m.RequireAck {
-			if _, err := js.PublishMsg(msg); err != nil {
+		natsMsg := nats.NewMsg(subject)
+		for k, v := range m.Headers {
+			natsMsg.Header.Set(k, v)
+		}
+		natsMsg.Data = m.Message
+		if err := nc.PublishMsg(natsMsg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// publishTimeouts flushes JetStream scheduled messages.
+// "publish" entries register or replace a schedule in the stream.
+// "purge" entries cancel a scheduled message by removing it from the stream.
+func publishTimeouts(js nats.JetStreamContext, timeouts []OutgoingTimeout) error {
+	for _, t := range timeouts {
+		switch t.Op {
+		case "publish":
+			natsMsg := nats.NewMsg(t.Subject)
+			natsMsg.Header.Set("Nats-Schedule", t.ScheduleAt)
+			natsMsg.Header.Set("Nats-Schedule-Target", t.Target)
+			for k, v := range t.Headers {
+				natsMsg.Header.Set(k, v)
+			}
+			natsMsg.Data = t.Message
+			if _, err := js.PublishMsg(natsMsg); err != nil {
 				return err
 			}
-		} else {
-			if err := nc.PublishMsg(msg); err != nil {
-				return err
+		case "purge":
+			if err := js.PurgeStream(StreamName, &nats.StreamPurgeRequest{Subject: t.Subject}); err != nil {
+				slog.Error("publishTimeouts: purge", "subject", t.Subject, "err", err)
 			}
 		}
 	}

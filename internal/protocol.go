@@ -2,9 +2,17 @@ package internal
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 )
+
+func newCorrID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
 
 const Version = "2026-04-01"
 
@@ -250,10 +258,38 @@ type UnblockMsg struct {
 }
 
 type OutgoingMessage struct {
-	Address    string          `json:"address"`
-	Message    json.RawMessage `json:"message"`
-	DedupID    string          `json:"dedupId"`
-	RequireAck bool            `json:"requireAck"`
+	Key     string            `json:"key,omitempty"`
+	Address string            `json:"address"`
+	Headers map[string]string `json:"headers,omitempty"`
+	Message json.RawMessage   `json:"message"`
+}
+
+type OutgoingTimeout struct {
+	Op         string            `json:"op"`
+	Subject    string            `json:"subject"`
+	ScheduleAt string            `json:"scheduleAt,omitempty"`
+	Target     string            `json:"target,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
+	Message    json.RawMessage   `json:"message,omitempty"`
+}
+
+// ---- timeout request data types ----
+
+type PromiseTimeoutData struct {
+	ID        string `json:"id"`
+	TimeoutAt int64  `json:"timeoutAt"`
+}
+
+type TaskTimeoutData struct {
+	ID        string `json:"id"`
+	Version   int    `json:"version"`
+	Type      int    `json:"type"`
+	TimeoutAt int64  `json:"timeoutAt"`
+}
+
+type ScheduleTimeoutData struct {
+	ID    string `json:"id"`
+	Token string `json:"token"`
 }
 
 const (

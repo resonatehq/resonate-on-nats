@@ -57,7 +57,7 @@ func startResonate(t *testing.T, url string) {
 	if err != nil {
 		t.Fatalf("jetstream: %v", err)
 	}
-	if err := EnsureStream(js, 16); err != nil {
+	if err := EnsureStream(nc, 16); err != nil {
 		t.Fatalf("ensure stream: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())

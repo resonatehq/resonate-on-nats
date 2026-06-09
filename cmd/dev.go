@@ -75,7 +75,7 @@ func runDev(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("jetstream: %w", err)
 	}
 
-	if err := internal.EnsureStream(js, partitions); err != nil {
+	if err := internal.EnsureStream(nc, partitions); err != nil {
 		return fmt.Errorf("ensure stream: %w", err)
 	}
 
