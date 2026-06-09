@@ -8,8 +8,9 @@ import (
 )
 
 var rootCmd = &cobra.Command{
-	Use:   "resonate-on-nats",
-	Short: "Resonate server on NATS",
+	Use:          "resonate-on-nats",
+	Short:        "Resonate server on NATS",
+	SilenceUsage: true,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 		levelStr, _ := cmd.Flags().GetString("log-level")
 		var level slog.Level
