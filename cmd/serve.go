@@ -14,22 +14,22 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var startCmd = &cobra.Command{
-	Use:   "start",
+var serveCmd = &cobra.Command{
+	Use:   "serve",
 	Short: "Start the Resonate server",
-	RunE:  runStart,
+	RunE:  runServe,
 }
 
 func init() {
-	startCmd.Flags().String("nats-url", nats.DefaultURL, "NATS server URL")
-	startCmd.Flags().Int("partitions", 16, "Total number of partitions")
-	startCmd.Flags().IntSlice("subscribe", nil, "Partition indices to handle (default: all)")
-	startCmd.Flags().String("auth-token", "", "Bearer token for authentication (optional)")
-	startCmd.Flags().Bool("debug", false, "Enable debug endpoints (debug.start, debug.stop, debug.reset, debug.tick, debug.snap)")
-	rootCmd.AddCommand(startCmd)
+	serveCmd.Flags().String("nats-url", nats.DefaultURL, "NATS server URL")
+	serveCmd.Flags().Int("partitions", 16, "Total number of partitions")
+	serveCmd.Flags().IntSlice("subscribe", nil, "Partition indices to handle (default: all)")
+	serveCmd.Flags().String("auth-token", "", "Bearer token for authentication (optional)")
+	serveCmd.Flags().Bool("debug", false, "Enable debug endpoints (debug.start, debug.stop, debug.reset, debug.tick, debug.snap)")
+	rootCmd.AddCommand(serveCmd)
 }
 
-func runStart(cmd *cobra.Command, args []string) error {
+func runServe(cmd *cobra.Command, args []string) error {
 	natsURL, _ := cmd.Flags().GetString("nats-url")
 	partitions, _ := cmd.Flags().GetInt("partitions")
 	subscribe, _ := cmd.Flags().GetIntSlice("subscribe")

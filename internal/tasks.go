@@ -1,7 +1,6 @@
 package internal
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -65,7 +64,7 @@ func appendTaskTimeout(state *OriginState, task *storedTask, timeoutType int) {
 	}
 	subject := taskTimeoutSubject(task.ID)
 	scheduleAt := "@at " + time.UnixMilli(*task.TimeoutAt).UTC().Format(time.RFC3339)
-	target := SubjectPrefix + "." + state.Origin
+	target := PublishSubject(state.Origin)
 
 	type taskTimeoutMsg struct {
 		Kind string          `json:"kind"`
@@ -446,7 +445,7 @@ func handleTaskFence(state *OriginState, head *RequestHead, data *TaskFenceData,
 	}
 
 	if actionReq.Head.Origin != "" && actionReq.Head.Origin != state.Origin {
-		addr := "nats://" + SubjectPrefix + "." + base64.RawURLEncoding.EncodeToString([]byte(actionReq.Head.Origin))
+		addr := PublishAddress(actionReq.Head.Origin)
 		state.Messages = append(state.Messages, OutgoingMessage{
 			Key:     fmt.Sprintf("%s:%s:%s", actionReq.Kind, data.ID, actionReq.Head.CorrID),
 			Address: addr,

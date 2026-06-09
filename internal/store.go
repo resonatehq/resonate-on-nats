@@ -11,18 +11,10 @@ import (
 
 // kvKey encodes an arbitrary origin string to a NATS KV-safe key.
 // NATS KV keys must match [-/_=\.a-zA-Z0-9]+; origins may contain unicode.
+// Keys are opaque: the origin is persisted inside every value (state.Origin),
+// so nothing ever decodes a key back to an origin.
 func kvKey(origin string) string {
-	return base64.URLEncoding.EncodeToString([]byte(origin))
-}
-
-// kvDecodeKey decodes a KV key produced by kvKey back to the original origin.
-// Returns the key unchanged if decoding fails (e.g. for DebugOrigin "_debug").
-func kvDecodeKey(key string) string {
-	b, err := base64.URLEncoding.DecodeString(key)
-	if err != nil {
-		return key
-	}
-	return string(b)
+	return base64.RawURLEncoding.EncodeToString([]byte(origin))
 }
 
 // storedPromise is the KV-persisted form of a promise.

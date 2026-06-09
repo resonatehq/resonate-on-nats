@@ -10,6 +10,8 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/spf13/cobra"
+
+	"github.com/resonatehq/resonate-on-nats/internal"
 )
 
 const clientVersion = "2026-04-01"
@@ -57,7 +59,7 @@ func getClientFlags(cmd *cobra.Command) (natsURL, origin, authToken string) {
 	return
 }
 
-// send publishes req to resonate.requests.{origin} and waits for a reply.
+// send publishes req to resonate.requests.{b64(origin)} and waits for a reply.
 func send(natsURL, origin, authToken string, req Envelope) (Envelope, error) {
 	nc, err := nats.Connect(natsURL)
 	if err != nil {
@@ -83,7 +85,7 @@ func send(natsURL, origin, authToken string, req Envelope) (Envelope, error) {
 	}
 
 	msg := &nats.Msg{
-		Subject: fmt.Sprintf("resonate.requests.%s", origin),
+		Subject: internal.PublishSubject(origin),
 		Data:    body,
 		Header:  nats.Header{},
 	}

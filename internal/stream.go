@@ -14,7 +14,10 @@ const (
 	SubjectPrefix = "resonate.requests"
 	QueueGroup    = "resonate-consumers"
 	KVBucket      = "RESONATE_STATE"
-	DebugOrigin   = "_debug"
+	// DebugKey is the KV key for the debug-mode flag, stored literally. It can
+	// never collide with an origin key: unpadded base64 output lengths are
+	// always ≡ 0, 2, or 3 (mod 4), and "debug" is 5 characters (5 mod 4 = 1).
+	DebugKey = "debug"
 )
 
 func EnsureStream(nc *nats.Conn, partitions int) error {
@@ -62,8 +65,17 @@ func Subscribe(js nats.JetStreamContext, partitions []int) ([]*nats.Subscription
 	return subs, nil
 }
 
+// PublishSubject returns the request subject for an origin. The origin is
+// base64-encoded so it forms a single valid subject token regardless of
+// content (origins may contain '.', '/', unicode, etc.), and so all
+// publishers hash the same origin to the same partition.
 func PublishSubject(origin string) string {
-	return fmt.Sprintf("%s.%s", SubjectPrefix, origin)
+	return SubjectPrefix + "." + base64.RawURLEncoding.EncodeToString([]byte(origin))
+}
+
+// PublishAddress returns the nats:// address form used by outbox messages.
+func PublishAddress(origin string) string {
+	return "nats://" + PublishSubject(origin)
 }
 
 func EnsureKV(js nats.JetStreamContext) (nats.KeyValue, error) {
@@ -77,13 +89,13 @@ func EnsureKV(js nats.JetStreamContext) (nats.KeyValue, error) {
 // ---- timeout subject helpers ----
 
 func promiseTimeoutSubject(promiseID string) string {
-	return "resonate.timeouts.promise." + base64.URLEncoding.EncodeToString([]byte(promiseID))
+	return "resonate.timeouts.promise." + base64.RawURLEncoding.EncodeToString([]byte(promiseID))
 }
 
 func taskTimeoutSubject(taskID string) string {
-	return "resonate.timeouts.task." + base64.URLEncoding.EncodeToString([]byte(taskID))
+	return "resonate.timeouts.task." + base64.RawURLEncoding.EncodeToString([]byte(taskID))
 }
 
 func scheduleTimeoutSubject(scheduleID string) string {
-	return "resonate.timeouts.schedule." + base64.URLEncoding.EncodeToString([]byte(scheduleID))
+	return "resonate.timeouts.schedule." + base64.RawURLEncoding.EncodeToString([]byte(scheduleID))
 }

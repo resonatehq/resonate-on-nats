@@ -60,7 +60,7 @@ func evalPromiseID(tmpl string, scheduleID string, timestamp int64) string {
 // appendScheduleTimeout registers a JetStream cron schedule for the schedule's cron expression.
 func appendScheduleTimeout(state *OriginState, ss *storedSchedule) {
 	subject := scheduleTimeoutSubject(ss.ID)
-	target := SubjectPrefix + "." + state.Origin
+	target := PublishSubject(state.Origin)
 
 	type scheduleTimeoutMsg struct {
 		Kind string              `json:"kind"`
@@ -199,7 +199,7 @@ func handleScheduleTimeout(state *OriginState, head *RequestHead, data *Schedule
 	}
 	reqJSON, _ := json.Marshal(req)
 
-	addr := "nats://" + SubjectPrefix + "." + promiseID
+	addr := PublishAddress(promiseID)
 	state.Messages = append(state.Messages, OutgoingMessage{
 		Key:     fmt.Sprintf("schedule.timeout:%s:%d", ss.ID, firedAt),
 		Address: addr,

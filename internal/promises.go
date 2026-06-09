@@ -86,7 +86,7 @@ func settlePromise(state *OriginState, sp *storedPromise, newState string, value
 func appendPromiseTimeout(state *OriginState, sp *storedPromise) {
 	subject := promiseTimeoutSubject(sp.ID)
 	scheduleAt := "@at " + time.UnixMilli(sp.TimeoutAt).UTC().Format(time.RFC3339)
-	target := SubjectPrefix + "." + state.Origin
+	target := PublishSubject(state.Origin)
 
 	type promiseTimeoutMsg struct {
 		Kind string             `json:"kind"`

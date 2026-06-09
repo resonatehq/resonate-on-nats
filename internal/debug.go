@@ -78,31 +78,37 @@ type debugSnapData struct {
 // ---- handlers ----
 
 func handleDebugStart(kv nats.KeyValue, head *RequestHead) []byte {
-	if _, err := kv.Put(DebugOrigin, []byte("1")); err != nil {
+	if _, err := kv.Put(DebugKey, []byte("1")); err != nil {
 		return Response("debug.start", head.CorrID, 500, fmt.Sprintf("kv put: %s", err))
 	}
 	return Response("debug.start", head.CorrID, 200, struct{}{})
 }
 
 func handleDebugStop(kv nats.KeyValue, head *RequestHead) []byte {
-	err := kv.Delete(DebugOrigin)
+	err := kv.Delete(DebugKey)
 	if err != nil && !errors.Is(err, nats.ErrKeyNotFound) {
 		return Response("debug.stop", head.CorrID, 500, fmt.Sprintf("kv delete: %s", err))
 	}
 	return Response("debug.stop", head.CorrID, 200, struct{}{})
 }
 
-func handleDebugReset(kv nats.KeyValue, head *RequestHead) []byte {
+func handleDebugReset(js nats.JetStreamContext, kv nats.KeyValue, head *RequestHead) []byte {
+	// Purge the stream first so no queued loop-back request or scheduled timeout
+	// published before the key sweep can re-create state after it. The KV bucket is
+	// backed by its own stream, so the per-key purge below is still required.
+	if err := js.PurgeStream(StreamName, &nats.StreamPurgeRequest{}); err != nil {
+		return Response("debug.reset", head.CorrID, 500, fmt.Sprintf("purge stream: %s", err))
+	}
 	keys, err := kv.Keys()
 	if err != nil && !errors.Is(err, nats.ErrNoKeysFound) {
 		return Response("debug.reset", head.CorrID, 500, fmt.Sprintf("kv keys: %s", err))
 	}
 	for _, key := range keys {
-		if key == DebugOrigin {
+		if key == DebugKey {
 			continue
 		}
-		if err := kv.Delete(key); err != nil {
-			return Response("debug.reset", head.CorrID, 500, fmt.Sprintf("kv delete %s: %s", key, err))
+		if err := kv.Purge(key); err != nil {
+			return Response("debug.reset", head.CorrID, 500, fmt.Sprintf("kv purge %s: %s", key, err))
 		}
 	}
 	return Response("debug.reset", head.CorrID, 200, struct{}{})
@@ -117,7 +123,7 @@ func handleDebugTick(kv nats.KeyValue, head *RequestHead, data *DebugTickData) [
 	t := data.Time
 
 	for _, key := range keys {
-		if key == DebugOrigin {
+		if key == DebugKey {
 			continue
 		}
 
@@ -143,7 +149,7 @@ func handleDebugTick(kv nats.KeyValue, head *RequestHead, data *DebugTickData) [
 					Head: RequestHead{CorrID: newCorrID(), Version: Version, Origin: state.Origin},
 					Data: reqData,
 				}
-				Dispatch(&state, req, nil, kv, t, true)
+				Dispatch(&state, req, nil, nil, kv, t, true)
 				break
 			}
 		}
@@ -175,7 +181,7 @@ func handleDebugTick(kv nats.KeyValue, head *RequestHead, data *DebugTickData) [
 				Head: RequestHead{CorrID: newCorrID(), Version: Version, Origin: state.Origin},
 				Data: reqData,
 			}
-			Dispatch(&state, req, nil, kv, t, true)
+			Dispatch(&state, req, nil, nil, kv, t, true)
 		}
 
 		// Schedule timeouts: compute scheduleNext the same way NATS would, inject it as
@@ -198,7 +204,7 @@ func handleDebugTick(kv nats.KeyValue, head *RequestHead, data *DebugTickData) [
 				headers := nats.Header{}
 				headers.Set("Nats-Schedule-Next", next.UTC().Format(time.RFC3339))
 
-				Dispatch(&state, req, headers, kv, t, true)
+				Dispatch(&state, req, headers, nil, kv, t, true)
 			}
 		}
 
@@ -248,7 +254,7 @@ func applyToOriginKV(kv nats.KeyValue, req RawRequest, now int64) {
 	if err != nil {
 		return
 	}
-	Dispatch(pState, &req, nil, kv, now, true)
+	Dispatch(pState, &req, nil, nil, kv, now, true)
 	data, err := json.Marshal(pState)
 	if err != nil {
 		return
@@ -279,7 +285,7 @@ func handleDebugSnap(kv nats.KeyValue, head *RequestHead) []byte {
 	}
 
 	for _, key := range keys {
-		if key == DebugOrigin {
+		if key == DebugKey {
 			continue
 		}
 
@@ -294,9 +300,6 @@ func handleDebugSnap(kv nats.KeyValue, head *RequestHead) []byte {
 		}
 		initOriginState(&state)
 		origin := state.Origin
-		if origin == "" {
-			origin = kvDecodeKey(key)
-		}
 
 		for _, sp := range state.Promises {
 			snap.Promises = append(snap.Promises, promiseSnap{Promise: *sp.toPromise(), Origin: origin})

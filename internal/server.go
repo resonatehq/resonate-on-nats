@@ -40,7 +40,7 @@ func Serve(ctx context.Context, nc *nats.Conn, js nats.JetStreamContext, partiti
 	var debugMode atomic.Bool
 
 	if debug {
-		watcher, err := kv.Watch(DebugOrigin)
+		watcher, err := kv.Watch(DebugKey)
 		if err != nil {
 			return fmt.Errorf("kv watch: %w", err)
 		}
@@ -165,7 +165,7 @@ func processMessage(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue, c
 			return
 		}
 
-		resp = Dispatch(state, &req, msg.Header, kv, now, debug)
+		resp = Dispatch(state, &req, msg.Header, js, kv, now, debug)
 
 		revision, err = SaveState(kv, cache, origin, state, revision)
 		if errors.Is(err, ErrCASConflict) {
@@ -230,16 +230,21 @@ func flushAllOutboxes(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue)
 		return
 	}
 	for _, key := range keys {
-		if key == DebugOrigin {
+		if key == DebugKey {
 			continue
 		}
-		origin := kvDecodeKey(key)
-		tmpCache := make(map[string]*cacheEntry)
-		state, revision, err := LoadState(kv, tmpCache, origin)
+		entry, err := kv.Get(key)
 		if err != nil {
-			slog.Error("flushAllOutboxes: LoadState", "origin", origin, "err", err)
+			slog.Error("flushAllOutboxes: kv get", "key", key, "err", err)
 			continue
 		}
+		var state OriginState
+		if err := json.Unmarshal(entry.Value(), &state); err != nil {
+			slog.Error("flushAllOutboxes: unmarshal", "key", key, "err", err)
+			continue
+		}
+		initOriginState(&state)
+		origin := state.Origin
 		if len(state.Messages) == 0 && len(state.Timeouts) == 0 {
 			continue
 		}
@@ -253,7 +258,8 @@ func flushAllOutboxes(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue)
 		}
 		state.Messages = []OutgoingMessage{}
 		state.Timeouts = []OutgoingTimeout{}
-		if _, err := SaveState(kv, tmpCache, origin, state, revision); err != nil {
+		tmpCache := make(map[string]*cacheEntry)
+		if _, err := SaveState(kv, tmpCache, origin, &state, entry.Revision()); err != nil {
 			slog.Error("flushAllOutboxes: SaveState", "origin", origin, "err", err)
 		}
 	}

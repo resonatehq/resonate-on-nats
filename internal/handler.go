@@ -8,9 +8,9 @@ import (
 
 // Dispatch applies pre-dispatch timeout expiry, then routes the request to the
 // appropriate handler and returns the serialized response.
-// kv is required only for debug.* request kinds; it may be nil otherwise.
+// js and kv are required only for debug.* request kinds; they may be nil otherwise.
 // When debug is false, debug.* request kinds return 501.
-func Dispatch(state *OriginState, req *RawRequest, headers nats.Header, kv nats.KeyValue, now int64, debug bool) []byte {
+func Dispatch(state *OriginState, req *RawRequest, headers nats.Header, js nats.JetStreamContext, kv nats.KeyValue, now int64, debug bool) []byte {
 	if state != nil {
 		applyTimeouts(state, now)
 	}
@@ -325,7 +325,7 @@ func Dispatch(state *OriginState, req *RawRequest, headers nats.Header, kv nats.
 		if !debug {
 			return Response(kind, corrID, 501, "not implemented")
 		}
-		return handleDebugReset(kv, &req.Head)
+		return handleDebugReset(js, kv, &req.Head)
 
 	case "debug.tick":
 		if !debug {
