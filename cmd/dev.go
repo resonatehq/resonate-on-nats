@@ -11,6 +11,7 @@ import (
 
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/resonatehq/resonate-on-nats/internal"
 	"github.com/spf13/cobra"
 )
@@ -24,7 +25,6 @@ var devCmd = &cobra.Command{
 func init() {
 	devCmd.Flags().Int("partitions", 1, "Total number of partitions")
 	devCmd.Flags().IntSlice("subscribe", nil, "Partition indices to handle (default: all)")
-	devCmd.Flags().String("auth-token", "", "Bearer token for authentication (optional)")
 	devCmd.Flags().Bool("debug", true, "Enable debug endpoints")
 	devCmd.Flags().Int("port", 4222, "Port for the embedded NATS server")
 	rootCmd.AddCommand(devCmd)
@@ -33,7 +33,6 @@ func init() {
 func runDev(cmd *cobra.Command, args []string) error {
 	partitions, _ := cmd.Flags().GetInt("partitions")
 	subscribe, _ := cmd.Flags().GetIntSlice("subscribe")
-	authToken, _ := cmd.Flags().GetString("auth-token")
 	debugFlag, _ := cmd.Flags().GetBool("debug")
 	port, _ := cmd.Flags().GetInt("port")
 
@@ -70,12 +69,12 @@ func runDev(cmd *cobra.Command, args []string) error {
 		}
 	}()
 
-	js, err := nc.JetStream()
+	js, err := jetstream.New(nc)
 	if err != nil {
 		return fmt.Errorf("jetstream: %w", err)
 	}
 
-	if err := internal.EnsureStream(nc, partitions); err != nil {
+	if err := internal.EnsureStream(js, partitions); err != nil {
 		return fmt.Errorf("ensure stream: %w", err)
 	}
 
@@ -90,5 +89,5 @@ func runDev(cmd *cobra.Command, args []string) error {
 
 	fmt.Println("Resonate dev server started (embedded NATS, fresh store).")
 	fmt.Println("Debug endpoints enabled. Press Ctrl+C to stop.")
-	return internal.Serve(ctx, nc, js, partitions, subscribe, authToken, debugFlag)
+	return internal.Serve(ctx, nc, js, partitions, subscribe, debugFlag)
 }

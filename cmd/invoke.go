@@ -30,7 +30,7 @@ func init() {
 }
 
 func runInvoke(cmd *cobra.Command, args []string) error {
-	natsURL, origin, authToken := getClientFlags(cmd)
+	natsURL, origin := getClientFlags(cmd)
 
 	funcName, _ := cmd.Flags().GetString("func")
 	argStrs, _ := cmd.Flags().GetStringArray("arg")
@@ -84,6 +84,6 @@ func runInvoke(cmd *cobra.Command, args []string) error {
 		Tags:      tags,
 	})
 
-	resp, err := send(natsURL, origin, authToken, Envelope{Kind: "promise.create", Data: data})
+	resp, err := send(natsURL, origin, Envelope{Kind: "promise.create", Data: data})
 	return printResponse(resp, err)
 }

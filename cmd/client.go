@@ -25,7 +25,6 @@ type Envelope struct {
 type Head struct {
 	CorrID  string `json:"corrId"`
 	Version string `json:"version"`
-	Auth    string `json:"auth,omitempty"`
 	Origin  string `json:"resonate:origin,omitempty"`
 	Status  int    `json:"status,omitempty"`
 }
@@ -48,19 +47,17 @@ func newClientCorrID() string {
 
 func addClientFlags(cmd *cobra.Command) {
 	cmd.PersistentFlags().String("nats-url", nats.DefaultURL, "NATS server URL")
-	cmd.PersistentFlags().String("auth-token", "", "Bearer token")
 	cmd.PersistentFlags().String("origin", "default", "Request origin")
 }
 
-func getClientFlags(cmd *cobra.Command) (natsURL, origin, authToken string) {
+func getClientFlags(cmd *cobra.Command) (natsURL, origin string) {
 	natsURL, _ = cmd.Flags().GetString("nats-url")
 	origin, _ = cmd.Flags().GetString("origin")
-	authToken, _ = cmd.Flags().GetString("auth-token")
 	return
 }
 
 // send publishes req to resonate.requests.{b64(origin)} and waits for a reply.
-func send(natsURL, origin, authToken string, req Envelope) (Envelope, error) {
+func send(natsURL, origin string, req Envelope) (Envelope, error) {
 	nc, err := nats.Connect(natsURL)
 	if err != nil {
 		return Envelope{}, fmt.Errorf("connect: %w", err)
@@ -76,7 +73,6 @@ func send(natsURL, origin, authToken string, req Envelope) (Envelope, error) {
 
 	req.Head.CorrID = newClientCorrID()
 	req.Head.Version = clientVersion
-	req.Head.Auth = authToken
 	req.Head.Origin = origin
 
 	body, err := json.Marshal(req)

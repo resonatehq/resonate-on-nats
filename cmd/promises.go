@@ -36,9 +36,9 @@ var promisesGetCmd = &cobra.Command{
 	Short: "Get a promise",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		natsURL, origin, authToken := getClientFlags(cmd)
+		natsURL, origin := getClientFlags(cmd)
 		data, _ := json.Marshal(map[string]string{"id": args[0]})
-		resp, err := send(natsURL, origin, authToken, Envelope{Kind: "promise.get", Data: data})
+		resp, err := send(natsURL, origin, Envelope{Kind: "promise.get", Data: data})
 		return printResponse(resp, err)
 	},
 }
@@ -48,7 +48,7 @@ var promisesCreateCmd = &cobra.Command{
 	Short: "Create a promise",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		natsURL, origin, authToken := getClientFlags(cmd)
+		natsURL, origin := getClientFlags(cmd)
 
 		timeout, _ := cmd.Flags().GetDuration("timeout")
 		paramData, _ := cmd.Flags().GetString("param-data")
@@ -70,7 +70,7 @@ var promisesCreateCmd = &cobra.Command{
 			Param:     clientValue{Headers: parseKeyValues(paramHeaders), Data: paramData},
 			Tags:      parseKeyValues(tags),
 		})
-		resp, err := send(natsURL, origin, authToken, Envelope{Kind: "promise.create", Data: data})
+		resp, err := send(natsURL, origin, Envelope{Kind: "promise.create", Data: data})
 		return printResponse(resp, err)
 	},
 }
@@ -80,9 +80,9 @@ var promisesRegisterCallbackCmd = &cobra.Command{
 	Short: "Register a callback on a promise",
 	Args:  cobra.ExactArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		natsURL, origin, authToken := getClientFlags(cmd)
+		natsURL, origin := getClientFlags(cmd)
 		data, _ := json.Marshal(map[string]string{"awaited": args[0], "awaiter": args[1]})
-		resp, err := send(natsURL, origin, authToken, Envelope{Kind: "promise.register_callback", Data: data})
+		resp, err := send(natsURL, origin, Envelope{Kind: "promise.register_callback", Data: data})
 		return printResponse(resp, err)
 	},
 }
@@ -92,10 +92,10 @@ var promisesRegisterListenerCmd = &cobra.Command{
 	Short: "Register a listener on a promise",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		natsURL, origin, authToken := getClientFlags(cmd)
+		natsURL, origin := getClientFlags(cmd)
 		address, _ := cmd.Flags().GetString("address")
 		data, _ := json.Marshal(map[string]string{"awaited": args[0], "address": address})
-		resp, err := send(natsURL, origin, authToken, Envelope{Kind: "promise.register_listener", Data: data})
+		resp, err := send(natsURL, origin, Envelope{Kind: "promise.register_listener", Data: data})
 		return printResponse(resp, err)
 	},
 }

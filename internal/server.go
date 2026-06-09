@@ -13,13 +13,14 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 // Serve subscribes to the specified partitions and processes messages until ctx is cancelled.
 // partitions is the total partition count (used for stream configuration); subscribe is the
 // subset of partition indices this instance handles (all partitions when nil or empty).
 // When debug is true, debug.* request kinds are enabled.
-func Serve(ctx context.Context, nc *nats.Conn, js nats.JetStreamContext, partitions int, subscribe []int, authToken string, debug bool) error {
+func Serve(ctx context.Context, nc *nats.Conn, js jetstream.JetStream, partitions int, subscribe []int, debug bool) error {
 	if len(subscribe) == 0 {
 		subscribe = make([]int, partitions)
 		for i := range subscribe {
@@ -32,7 +33,7 @@ func Serve(ctx context.Context, nc *nats.Conn, js nats.JetStreamContext, partiti
 		return fmt.Errorf("ensure kv: %w", err)
 	}
 
-	subs, err := Subscribe(js, subscribe)
+	consumers, err := Subscribe(js, subscribe)
 	if err != nil {
 		return fmt.Errorf("subscribe: %w", err)
 	}
@@ -40,7 +41,7 @@ func Serve(ctx context.Context, nc *nats.Conn, js nats.JetStreamContext, partiti
 	var debugMode atomic.Bool
 
 	if debug {
-		watcher, err := kv.Watch(DebugKey)
+		watcher, err := kv.Watch(ctx, DebugKey)
 		if err != nil {
 			return fmt.Errorf("kv watch: %w", err)
 		}
@@ -57,7 +58,7 @@ func Serve(ctx context.Context, nc *nats.Conn, js nats.JetStreamContext, partiti
 					if entry == nil {
 						continue
 					}
-					active := entry.Operation() != nats.KeyValueDelete && entry.Operation() != nats.KeyValuePurge
+					active := entry.Operation() != jetstream.KeyValueDelete && entry.Operation() != jetstream.KeyValuePurge
 					debugMode.Store(active)
 					if !active {
 						flushAllOutboxes(nc, js, kv)
@@ -68,24 +69,27 @@ func Serve(ctx context.Context, nc *nats.Conn, js nats.JetStreamContext, partiti
 	}
 
 	var wg sync.WaitGroup
-	for _, sub := range subs {
+	for _, cons := range consumers {
 		wg.Add(1)
-		go func(sub *nats.Subscription) {
+		go func(cons jetstream.Consumer) {
 			defer wg.Done()
 			cache := make(map[string]*cacheEntry)
 			for {
-				msgs, err := sub.Fetch(1, nats.MaxWait(time.Second))
+				if ctx.Err() != nil {
+					return
+				}
+				batch, err := cons.Fetch(1, jetstream.FetchMaxWait(time.Second))
 				if err != nil {
 					if ctx.Err() != nil {
 						return
 					}
 					continue
 				}
-				for _, msg := range msgs {
-					processMessage(nc, js, kv, cache, authToken, debug, &debugMode, msg)
+				for msg := range batch.Messages() {
+					processMessage(nc, js, kv, cache, debug, &debugMode, msg)
 				}
 			}
-		}(sub)
+		}(cons)
 	}
 
 	<-ctx.Done()
@@ -93,17 +97,17 @@ func Serve(ctx context.Context, nc *nats.Conn, js nats.JetStreamContext, partiti
 	return nil
 }
 
-func processMessage(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue, cache map[string]*cacheEntry, authToken string, debug bool, debugMode *atomic.Bool, msg *nats.Msg) {
-	slog.Debug("message received", "body", string(msg.Data))
+func processMessage(nc *nats.Conn, js jetstream.JetStream, kv jetstream.KeyValue, cache map[string]*cacheEntry, debug bool, debugMode *atomic.Bool, msg jetstream.Msg) {
+	slog.Debug("message received", "body", string(msg.Data()))
 
-	replyTo := msg.Header.Get("Resonate-Reply-To")
+	replyTo := msg.Headers().Get("Resonate-Reply-To")
 	if replyTo == "" {
 		msg.Term()
 		return
 	}
 
 	var req RawRequest
-	if err := json.Unmarshal(msg.Data, &req); err != nil {
+	if err := json.Unmarshal(msg.Data(), &req); err != nil {
 		if err := nc.Publish(replyTo, Response(req.Kind, req.Head.CorrID, 400, "bad request")); err != nil {
 			slog.Error("publish", "err", err)
 		}
@@ -136,14 +140,6 @@ func processMessage(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue, c
 		return
 	}
 
-	if authToken != "" && req.Head.Auth != authToken {
-		if err := nc.Publish(replyTo, Response(req.Kind, req.Head.CorrID, 401, "unauthorized")); err != nil {
-			slog.Error("publish", "err", err)
-		}
-		msg.Ack()
-		return
-	}
-
 	var now int64
 	if req.Head.DebugTime != nil {
 		now = *req.Head.DebugTime
@@ -165,7 +161,7 @@ func processMessage(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue, c
 			return
 		}
 
-		resp = Dispatch(state, &req, msg.Header, js, kv, now, debug)
+		resp = Dispatch(state, &req, msg.Headers(), js, kv, now, debug)
 
 		revision, err = SaveState(kv, cache, origin, state, revision)
 		if errors.Is(err, ErrCASConflict) {
@@ -197,14 +193,11 @@ func processMessage(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue, c
 		}
 		state.Messages = []OutgoingMessage{}
 		state.Timeouts = []OutgoingTimeout{}
-		var err error
-		revision, err = SaveState(kv, cache, origin, state, revision)
-		if err != nil {
+		if _, err := SaveState(kv, cache, origin, state, revision); err != nil {
 			slog.Error("SaveState (clear outbox)", "err", err)
 			msg.Nak()
 			return
 		}
-		_ = revision
 	}
 
 	// --- respond and ack ---
@@ -223,8 +216,9 @@ func processMessage(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue, c
 
 // flushAllOutboxes sweeps every origin in the KV store and publishes any accumulated
 // outbox messages. Called in the watcher goroutine when debug mode is deactivated.
-func flushAllOutboxes(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue) {
-	keys, err := kv.Keys()
+func flushAllOutboxes(nc *nats.Conn, js jetstream.JetStream, kv jetstream.KeyValue) {
+	ctx := context.Background()
+	keys, err := kv.Keys(ctx)
 	if err != nil {
 		slog.Error("flushAllOutboxes: kv keys", "err", err)
 		return
@@ -233,7 +227,7 @@ func flushAllOutboxes(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue)
 		if key == DebugKey {
 			continue
 		}
-		entry, err := kv.Get(key)
+		entry, err := kv.Get(ctx, key)
 		if err != nil {
 			slog.Error("flushAllOutboxes: kv get", "key", key, "err", err)
 			continue
@@ -268,7 +262,7 @@ func flushAllOutboxes(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue)
 // publishMessages publishes each message to its target NATS subject.
 // If m.Confirm is true, js.PublishMsg is used and blocks until a PubAck is received;
 // otherwise nc.PublishMsg is used (fire-and-forget).
-func publishMessages(nc *nats.Conn, js nats.JetStreamContext, msgs []OutgoingMessage) error {
+func publishMessages(nc *nats.Conn, js jetstream.JetStream, msgs []OutgoingMessage) error {
 	for _, m := range msgs {
 		u, err := url.Parse(m.Address)
 		if err != nil || u.Scheme != "nats" || u.Host == "" {
@@ -282,7 +276,7 @@ func publishMessages(nc *nats.Conn, js nats.JetStreamContext, msgs []OutgoingMes
 		}
 		natsMsg.Data = m.Message
 		if m.Confirm {
-			if _, err := js.PublishMsg(natsMsg); err != nil {
+			if _, err := js.PublishMsg(context.Background(), natsMsg); err != nil {
 				return err
 			}
 		} else {
@@ -297,7 +291,9 @@ func publishMessages(nc *nats.Conn, js nats.JetStreamContext, msgs []OutgoingMes
 // publishTimeouts flushes JetStream scheduled messages.
 // "publish" entries register or replace a schedule in the stream.
 // "purge" entries cancel a scheduled message by removing it from the stream.
-func publishTimeouts(js nats.JetStreamContext, timeouts []OutgoingTimeout) error {
+func publishTimeouts(js jetstream.JetStream, timeouts []OutgoingTimeout) error {
+	ctx := context.Background()
+	var stream jetstream.Stream
 	for _, t := range timeouts {
 		switch t.Op {
 		case "publish":
@@ -308,11 +304,19 @@ func publishTimeouts(js nats.JetStreamContext, timeouts []OutgoingTimeout) error
 				natsMsg.Header.Set(k, v)
 			}
 			natsMsg.Data = t.Message
-			if _, err := js.PublishMsg(natsMsg); err != nil {
+			if _, err := js.PublishMsg(ctx, natsMsg); err != nil {
 				return err
 			}
 		case "purge":
-			if err := js.PurgeStream(StreamName, &nats.StreamPurgeRequest{Subject: t.Subject}); err != nil {
+			if stream == nil {
+				var err error
+				stream, err = js.Stream(ctx, StreamName)
+				if err != nil {
+					slog.Error("publishTimeouts: stream lookup", "err", err)
+					continue
+				}
+			}
+			if err := stream.Purge(ctx, jetstream.WithPurgeSubject(t.Subject)); err != nil {
 				slog.Error("publishTimeouts: purge", "subject", t.Subject, "err", err)
 			}
 		}

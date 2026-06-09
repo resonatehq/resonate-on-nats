@@ -157,16 +157,7 @@ func handleTaskGet(state *OriginState, head *RequestHead, data *TaskGetData, _ i
 
 // handleTaskCreate implements transitions 7–14.
 func handleTaskCreate(state *OriginState, head *RequestHead, data *TaskCreateData, now int64) []byte {
-	var actionReq RawRequest
-	if err := json.Unmarshal(data.Action, &actionReq); err != nil {
-		return Response("task.create", head.CorrID, 400, "bad action")
-	}
-	var actionData PromiseCreateData
-	if err := json.Unmarshal(actionReq.Data, &actionData); err != nil {
-		return Response("task.create", head.CorrID, 400, "bad action data")
-	}
-
-	taskID := actionData.ID
+	taskID := data.action.ID
 
 	// Promise exists but task does not → 422 (promise is incompatible with task semantics).
 	if _, promiseOK := state.Promises[taskID]; promiseOK {
@@ -210,7 +201,7 @@ func handleTaskCreate(state *OriginState, head *RequestHead, data *TaskCreateDat
 	}
 
 	// Task does not exist: create promise + task atomically (rows 7–8).
-	sp, _, _ := applyPromiseCreate(state, &actionData, now, now)
+	sp, _, _ := applyPromiseCreate(state, data.action, now, now)
 
 	ttl := data.TTL
 	pid := data.PID
@@ -308,21 +299,13 @@ func handleTaskSuspend(state *OriginState, head *RequestHead, data *TaskSuspendD
 	if task.State != "acquired" || task.Version != *data.Version {
 		return Response("task.suspend", head.CorrID, 409, "conflict")
 	}
-	// Parse all actions (row 38: 422 if any awaited promise not found).
-	awaitedIDs := make([]string, 0, len(data.Actions))
-	for _, rawAction := range data.Actions {
-		var actionReq RawRequest
-		if err := json.Unmarshal(rawAction, &actionReq); err != nil {
-			return Response("task.suspend", head.CorrID, 400, "bad action")
-		}
-		var actionData PromiseRegisterCallbackData
-		if err := json.Unmarshal(actionReq.Data, &actionData); err != nil {
-			return Response("task.suspend", head.CorrID, 400, "bad action data")
-		}
-		if _, exists := state.Promises[actionData.Awaited]; !exists {
+	// Check all actions (row 38: 422 if any awaited promise not found).
+	awaitedIDs := make([]string, 0, len(data.actions))
+	for _, action := range data.actions {
+		if _, exists := state.Promises[action.Awaited]; !exists {
 			return Response("task.suspend", head.CorrID, 422, "awaited promise not found")
 		}
-		awaitedIDs = append(awaitedIDs, actionData.Awaited)
+		awaitedIDs = append(awaitedIDs, action.Awaited)
 	}
 
 	// Row 39: existing resumes or any awaited already settled → 300 (resume immediately).
@@ -403,15 +386,6 @@ func handleTaskFulfill(state *OriginState, head *RequestHead, data *TaskFulfillD
 		return Response("task.fulfill", head.CorrID, 409, "conflict")
 	}
 
-	var actionReq RawRequest
-	if err := json.Unmarshal(data.Action, &actionReq); err != nil {
-		return Response("task.fulfill", head.CorrID, 400, "bad action")
-	}
-	var actionData PromiseSettleData
-	if err := json.Unmarshal(actionReq.Data, &actionData); err != nil {
-		return Response("task.fulfill", head.CorrID, 400, "bad action data")
-	}
-
 	// Transition task to fulfilled before settling the promise so that
 	// settlePromise's EnqueueSettle side effect sees it already fulfilled.
 	task.State = "fulfilled"
@@ -421,7 +395,7 @@ func handleTaskFulfill(state *OriginState, head *RequestHead, data *TaskFulfillD
 	task.TimeoutAt = nil
 	purgeTaskTimeout(state, task.ID)
 
-	status, sp := applyPromiseSettle(state, &actionData, now)
+	status, sp := applyPromiseSettle(state, data.action, now)
 	if status == 404 {
 		return Response("task.fulfill", head.CorrID, 404, "promise not found")
 	}
@@ -439,11 +413,7 @@ func handleTaskFence(state *OriginState, head *RequestHead, data *TaskFenceData,
 		return Response("task.fence", head.CorrID, 409, "conflict")
 	}
 
-	var actionReq RawRequest
-	if err := json.Unmarshal(data.Action, &actionReq); err != nil {
-		return Response("task.fence", head.CorrID, 400, "bad action")
-	}
-
+	actionReq := data.actionReq
 	if actionReq.Head.Origin != "" && actionReq.Head.Origin != state.Origin {
 		addr := PublishAddress(actionReq.Head.Origin)
 		state.Messages = append(state.Messages, OutgoingMessage{
@@ -461,29 +431,19 @@ func handleTaskFence(state *OriginState, head *RequestHead, data *TaskFenceData,
 	var actionStatus int
 	var actionPromise *storedPromise
 
+	// Validate guarantees exactly one of the parsed actions is set.
 	switch actionReq.Kind {
 	case "promise.create":
-		var actionData PromiseCreateData
-		if err := json.Unmarshal(actionReq.Data, &actionData); err != nil {
-			return Response("task.fence", head.CorrID, 400, "bad action data")
-		}
 		var childTask *storedTask
 		var created bool
-		actionPromise, childTask, created = applyPromiseCreate(state, &actionData, now, now)
+		actionPromise, childTask, created = applyPromiseCreate(state, data.createAction, now, now)
 		if created && childTask != nil && childTask.State == "pending" {
 			appendExecuteMsg(state, childTask)
 		}
 		actionStatus = 200
 
 	case "promise.settle":
-		var actionData PromiseSettleData
-		if err := json.Unmarshal(actionReq.Data, &actionData); err != nil {
-			return Response("task.fence", head.CorrID, 400, "bad action data")
-		}
-		actionStatus, actionPromise = applyPromiseSettle(state, &actionData, now)
-
-	default:
-		return Response("task.fence", head.CorrID, 400, "unsupported action kind")
+		actionStatus, actionPromise = applyPromiseSettle(state, data.settleAction, now)
 	}
 
 	var ap *Promise

@@ -3,9 +3,9 @@ package internal
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 
-	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -20,12 +20,9 @@ const (
 	DebugKey = "debug"
 )
 
-func EnsureStream(nc *nats.Conn, partitions int) error {
-	js, err := jetstream.New(nc)
-	if err != nil {
-		return fmt.Errorf("jetstream: %w", err)
-	}
-
+// EnsureStream creates or updates the request stream, including the subject
+// transform that partitions requests and the timeout subjects.
+func EnsureStream(js jetstream.JetStream, partitions int) error {
 	transform := fmt.Sprintf("%s.*", SubjectPrefix)
 	destination := fmt.Sprintf("%s.{{partition(%d,1)}}", SubjectPrefix, partitions)
 
@@ -45,24 +42,27 @@ func EnsureStream(nc *nats.Conn, partitions int) error {
 	return nil
 }
 
-// Subscribe creates one pull subscription per entry in partitions.
-func Subscribe(js nats.JetStreamContext, partitions []int) ([]*nats.Subscription, error) {
-	subs := make([]*nats.Subscription, len(partitions))
+// Subscribe creates one durable pull consumer per entry in partitions.
+func Subscribe(js jetstream.JetStream, partitions []int) ([]jetstream.Consumer, error) {
+	ctx := context.Background()
+	consumers := make([]jetstream.Consumer, len(partitions))
 	for i, p := range partitions {
 		subject := fmt.Sprintf("%s.%d", SubjectPrefix, p)
-		consumer := fmt.Sprintf("resonate-consumer-%d", p)
+		name := fmt.Sprintf("resonate-consumer-%d", p)
 
-		sub, err := js.PullSubscribe(subject, consumer,
-			nats.MaxAckPending(1),
-			nats.AckExplicit(),
-			nats.DeliverAll(),
-		)
+		cons, err := js.CreateOrUpdateConsumer(ctx, StreamName, jetstream.ConsumerConfig{
+			Durable:       name,
+			FilterSubject: subject,
+			AckPolicy:     jetstream.AckExplicitPolicy,
+			DeliverPolicy: jetstream.DeliverAllPolicy,
+			MaxAckPending: 1,
+		})
 		if err != nil {
 			return nil, err
 		}
-		subs[i] = sub
+		consumers[i] = cons
 	}
-	return subs, nil
+	return consumers, nil
 }
 
 // PublishSubject returns the request subject for an origin. The origin is
@@ -78,10 +78,12 @@ func PublishAddress(origin string) string {
 	return "nats://" + PublishSubject(origin)
 }
 
-func EnsureKV(js nats.JetStreamContext) (nats.KeyValue, error) {
-	kv, err := js.KeyValue(KVBucket)
-	if err == nats.ErrBucketNotFound {
-		return js.CreateKeyValue(&nats.KeyValueConfig{Bucket: KVBucket})
+// EnsureKV returns the state KV bucket, creating it if it does not exist.
+func EnsureKV(js jetstream.JetStream) (jetstream.KeyValue, error) {
+	ctx := context.Background()
+	kv, err := js.KeyValue(ctx, KVBucket)
+	if errors.Is(err, jetstream.ErrBucketNotFound) {
+		return js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: KVBucket})
 	}
 	return kv, err
 }

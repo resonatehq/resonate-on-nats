@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 // ---- snap response types ----
@@ -77,64 +79,87 @@ type debugSnapData struct {
 
 // ---- handlers ----
 
-func handleDebugStart(kv nats.KeyValue, head *RequestHead) []byte {
-	if _, err := kv.Put(DebugKey, []byte("1")); err != nil {
+func handleDebugStart(kv jetstream.KeyValue, head *RequestHead) []byte {
+	if _, err := kv.Put(context.Background(), DebugKey, []byte("1")); err != nil {
 		return Response("debug.start", head.CorrID, 500, fmt.Sprintf("kv put: %s", err))
 	}
 	return Response("debug.start", head.CorrID, 200, struct{}{})
 }
 
-func handleDebugStop(kv nats.KeyValue, head *RequestHead) []byte {
-	err := kv.Delete(DebugKey)
-	if err != nil && !errors.Is(err, nats.ErrKeyNotFound) {
+func handleDebugStop(kv jetstream.KeyValue, head *RequestHead) []byte {
+	err := kv.Delete(context.Background(), DebugKey)
+	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 		return Response("debug.stop", head.CorrID, 500, fmt.Sprintf("kv delete: %s", err))
 	}
 	return Response("debug.stop", head.CorrID, 200, struct{}{})
 }
 
-func handleDebugReset(js nats.JetStreamContext, kv nats.KeyValue, head *RequestHead) []byte {
+func handleDebugReset(js jetstream.JetStream, kv jetstream.KeyValue, head *RequestHead) []byte {
+	ctx := context.Background()
 	// Purge the stream first so no queued loop-back request or scheduled timeout
 	// published before the key sweep can re-create state after it. The KV bucket is
 	// backed by its own stream, so the per-key purge below is still required.
-	if err := js.PurgeStream(StreamName, &nats.StreamPurgeRequest{}); err != nil {
+	stream, err := js.Stream(ctx, StreamName)
+	if err != nil {
 		return Response("debug.reset", head.CorrID, 500, fmt.Sprintf("purge stream: %s", err))
 	}
-	keys, err := kv.Keys()
-	if err != nil && !errors.Is(err, nats.ErrNoKeysFound) {
+	if err := stream.Purge(ctx); err != nil {
+		return Response("debug.reset", head.CorrID, 500, fmt.Sprintf("purge stream: %s", err))
+	}
+	keys, err := kv.Keys(ctx)
+	if err != nil && !errors.Is(err, jetstream.ErrNoKeysFound) {
 		return Response("debug.reset", head.CorrID, 500, fmt.Sprintf("kv keys: %s", err))
 	}
 	for _, key := range keys {
 		if key == DebugKey {
 			continue
 		}
-		if err := kv.Purge(key); err != nil {
+		if err := kv.Purge(ctx, key); err != nil {
 			return Response("debug.reset", head.CorrID, 500, fmt.Sprintf("kv purge %s: %s", key, err))
 		}
 	}
 	return Response("debug.reset", head.CorrID, 200, struct{}{})
 }
 
-func handleDebugTick(kv nats.KeyValue, head *RequestHead, data *DebugTickData) []byte {
-	keys, err := kv.Keys()
-	if err != nil && !errors.Is(err, nats.ErrNoKeysFound) {
+func handleDebugTick(kv jetstream.KeyValue, head *RequestHead, data *DebugTickData) []byte {
+	keys, err := kv.Keys(context.Background())
+	if err != nil && !errors.Is(err, jetstream.ErrNoKeysFound) {
 		return Response("debug.tick", head.CorrID, 500, fmt.Sprintf("kv keys: %s", err))
 	}
-
-	t := data.Time
 
 	for _, key := range keys {
 		if key == DebugKey {
 			continue
 		}
+		if err := tickOrigin(kv, key, data.Time); err != nil {
+			return Response("debug.tick", head.CorrID, 500, fmt.Sprintf("tick %s: %s", key, err))
+		}
+	}
 
-		entry, err := kv.Get(key)
+	// Actions are vestigial — the protocol still types them but callers no longer consume them.
+	return Response("debug.tick", head.CorrID, 200, []DebugTickAction{})
+}
+
+// tickOrigin advances a single origin's state to time t: it dispatches due promise,
+// task, and schedule timeouts, applies confirmed outgoing messages to their target
+// origins, and persists the result with a CAS write, retrying the whole pass on a
+// lost race. Timeout dispatches are fenced and message applies go through Dispatch,
+// so re-running the pass against freshly loaded state is safe.
+func tickOrigin(kv jetstream.KeyValue, key string, t int64) error {
+	ctx := context.Background()
+	const maxRetries = 5
+	for range maxRetries {
+		entry, err := kv.Get(ctx, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			return nil // deleted between Keys and Get
+		}
 		if err != nil {
-			continue
+			return fmt.Errorf("kv get: %w", err)
 		}
 
 		var state OriginState
 		if err := json.Unmarshal(entry.Value(), &state); err != nil {
-			continue
+			return fmt.Errorf("unmarshal: %w", err)
 		}
 		initOriginState(&state)
 
@@ -223,52 +248,53 @@ func handleDebugTick(kv nats.KeyValue, head *RequestHead, data *DebugTickData) [
 				remaining = append(remaining, msg)
 				continue
 			}
-			applyToOriginKV(kv, req, t)
+			if err := applyToOriginKV(kv, req, t); err != nil {
+				return fmt.Errorf("apply message to %q: %w", req.Head.Origin, err)
+			}
 		}
 		state.Messages = remaining
 
-		newData, err := json.Marshal(&state)
-		if err != nil {
-			return Response("debug.tick", head.CorrID, 500, fmt.Sprintf("marshal %s: %s", key, err))
+		_, err = SaveState(kv, make(map[string]*cacheEntry), state.Origin, &state, entry.Revision())
+		if errors.Is(err, ErrCASConflict) {
+			continue
 		}
-		kv.Update(key, newData, entry.Revision()) //nolint
+		return err
 	}
-
-	// Actions are vestigial — the protocol still types them but callers no longer consume them.
-	return Response("debug.tick", head.CorrID, 200, []DebugTickAction{})
+	return ErrCASConflict
 }
 
 // applyToOriginKV loads the origin named in req.Head.Origin, dispatches req against it,
-// and persists the result. Used by handleDebugTick to apply schedule-fired promise.create
-// messages synchronously without going through NATS.
-func applyToOriginKV(kv nats.KeyValue, req RawRequest, now int64) {
+// and persists the result with a CAS write, retrying on a lost race. Used by tickOrigin
+// to apply schedule-fired promise.create messages synchronously without going through NATS.
+func applyToOriginKV(kv jetstream.KeyValue, req RawRequest, now int64) error {
 	origin := req.Head.Origin
 	if origin == "" {
-		return
+		return errors.New("message has no origin")
 	}
 	if req.Head.DebugTime != nil {
 		now = *req.Head.DebugTime
 	}
-	tmpCache := make(map[string]*cacheEntry)
-	pState, pRevision, err := LoadState(kv, tmpCache, origin)
-	if err != nil {
-		return
+	const maxRetries = 5
+	for range maxRetries {
+		cache := make(map[string]*cacheEntry)
+		state, revision, err := LoadState(kv, cache, origin)
+		if err != nil {
+			return err
+		}
+		Dispatch(state, &req, nil, nil, kv, now, true)
+		_, err = SaveState(kv, cache, origin, state, revision)
+		if errors.Is(err, ErrCASConflict) {
+			continue
+		}
+		return err
 	}
-	Dispatch(pState, &req, nil, nil, kv, now, true)
-	data, err := json.Marshal(pState)
-	if err != nil {
-		return
-	}
-	if pRevision == 0 {
-		kv.Create(kvKey(origin), data) //nolint
-	} else {
-		kv.Update(kvKey(origin), data, pRevision) //nolint
-	}
+	return ErrCASConflict
 }
 
-func handleDebugSnap(kv nats.KeyValue, head *RequestHead) []byte {
-	keys, err := kv.Keys()
-	if err != nil && !errors.Is(err, nats.ErrNoKeysFound) {
+func handleDebugSnap(kv jetstream.KeyValue, head *RequestHead) []byte {
+	ctx := context.Background()
+	keys, err := kv.Keys(ctx)
+	if err != nil && !errors.Is(err, jetstream.ErrNoKeysFound) {
 		return Response("debug.snap", head.CorrID, 500, fmt.Sprintf("kv keys: %s", err))
 	}
 
@@ -289,7 +315,7 @@ func handleDebugSnap(kv nats.KeyValue, head *RequestHead) []byte {
 			continue
 		}
 
-		entry, err := kv.Get(key)
+		entry, err := kv.Get(ctx, key)
 		if err != nil {
 			continue
 		}

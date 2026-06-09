@@ -166,7 +166,6 @@ func applyPromiseCreate(state *OriginState, data *PromiseCreateData, createdAt, 
 		state.Promises[data.ID] = sp
 		appendPromiseTimeout(state, sp)
 		if hasTarget {
-			_ = isTimer
 			expiresAt := now + TaskRetryTTL
 			st := &storedTask{
 				ID:        data.ID,

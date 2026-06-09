@@ -190,10 +190,16 @@ func handleScheduleTimeout(state *OriginState, head *RequestHead, data *Schedule
 	req := RawRequest{
 		Kind: "promise.create",
 		Head: RequestHead{
-			CorrID:    newCorrID(),
-			Version:   Version,
-			Origin:    promiseID,
-			DebugTime: &firedAt, // TODO: long-term solution for back-dating schedule-fired promises is TBD
+			CorrID:  newCorrID(),
+			Version: Version,
+			Origin:  promiseID,
+			// Back-date the promise.create to the scheduled fire time. The receiving
+			// partition uses DebugTime as its "now", so the promise's createdAt and
+			// expiry (firedAt + PromiseTimeout) are anchored to when the schedule
+			// fired, not when this outbox message happens to be delivered. That keeps
+			// the transition deterministic across delivery latency and at-least-once
+			// redelivery, and carries virtual time correctly in debug mode.
+			DebugTime: &firedAt,
 		},
 		Data: reqDataJSON,
 	}

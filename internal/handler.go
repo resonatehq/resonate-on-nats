@@ -4,13 +4,42 @@ import (
 	"encoding/json"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 )
+
+// validatable is implemented by every request data struct. Validate carries the
+// cross-field rules that struct tags cannot express; head is the head of the
+// enclosing request, since several rules compare against it.
+type validatable interface {
+	Validate(head *RequestHead) error
+}
+
+// decode unmarshals raw into T, then applies struct-tag validation followed by
+// the type's cross-field Validate rules. The PT constraint forces every
+// decodable request type to implement Validate, so a new request kind cannot
+// compile without one and silently skip validation.
+func decode[T any, PT interface {
+	*T
+	validatable
+}](raw json.RawMessage, head *RequestHead) (*T, error) {
+	var data T
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return nil, err
+	}
+	if err := validate.Struct(&data); err != nil {
+		return nil, err
+	}
+	if err := PT(&data).Validate(head); err != nil {
+		return nil, err
+	}
+	return &data, nil
+}
 
 // Dispatch applies pre-dispatch timeout expiry, then routes the request to the
 // appropriate handler and returns the serialized response.
 // js and kv are required only for debug.* request kinds; they may be nil otherwise.
 // When debug is false, debug.* request kinds return 501.
-func Dispatch(state *OriginState, req *RawRequest, headers nats.Header, js nats.JetStreamContext, kv nats.KeyValue, now int64, debug bool) []byte {
+func Dispatch(state *OriginState, req *RawRequest, headers nats.Header, js jetstream.JetStream, kv jetstream.KeyValue, now int64, debug bool) []byte {
 	if state != nil {
 		applyTimeouts(state, now)
 	}
@@ -20,248 +49,113 @@ func Dispatch(state *OriginState, req *RawRequest, headers nats.Header, js nats.
 
 	switch kind {
 	case "promise.get":
-		var data PromiseGetData
-		if err := json.Unmarshal(req.Data, &data); err != nil {
+		data, err := decode[PromiseGetData](req.Data, &req.Head)
+		if err != nil {
 			return Response(kind, corrID, 400, "bad request")
 		}
-		if err := validate.Struct(&data); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		return handlePromiseGet(state, &req.Head, &data, now)
+		return handlePromiseGet(state, &req.Head, data, now)
 
 	case "promise.create":
-		var data PromiseCreateData
-		if err := json.Unmarshal(req.Data, &data); err != nil {
+		data, err := decode[PromiseCreateData](req.Data, &req.Head)
+		if err != nil {
 			return Response(kind, corrID, 400, "bad request")
 		}
-		if err := validate.Struct(&data); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		if req.Head.Origin != "" && data.Tags["resonate:origin"] != "" &&
-			req.Head.Origin != data.Tags["resonate:origin"] {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		return handlePromiseCreate(state, &req.Head, &data, now)
+		return handlePromiseCreate(state, &req.Head, data, now)
 
 	case "promise.settle":
-		var data PromiseSettleData
-		if err := json.Unmarshal(req.Data, &data); err != nil {
+		data, err := decode[PromiseSettleData](req.Data, &req.Head)
+		if err != nil {
 			return Response(kind, corrID, 400, "bad request")
 		}
-		if err := validate.Struct(&data); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		return handlePromiseSettle(state, &req.Head, &data, now)
+		return handlePromiseSettle(state, &req.Head, data, now)
 
 	case "promise.register_callback":
-		var data PromiseRegisterCallbackData
-		if err := json.Unmarshal(req.Data, &data); err != nil {
+		data, err := decode[PromiseRegisterCallbackData](req.Data, &req.Head)
+		if err != nil {
 			return Response(kind, corrID, 400, "bad request")
 		}
-		if err := validate.Struct(&data); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		if data.Awaited == data.Awaiter {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		return handlePromiseRegisterCallback(state, &req.Head, &data, now)
+		return handlePromiseRegisterCallback(state, &req.Head, data, now)
 
 	case "promise.register_listener":
-		var data PromiseRegisterListenerData
-		if err := json.Unmarshal(req.Data, &data); err != nil {
+		data, err := decode[PromiseRegisterListenerData](req.Data, &req.Head)
+		if err != nil {
 			return Response(kind, corrID, 400, "bad request")
 		}
-		if err := validate.Struct(&data); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		return handlePromiseRegisterListener(state, &req.Head, &data, now)
+		return handlePromiseRegisterListener(state, &req.Head, data, now)
 
 	case "task.get":
-		var data TaskGetData
-		if err := json.Unmarshal(req.Data, &data); err != nil {
+		data, err := decode[TaskGetData](req.Data, &req.Head)
+		if err != nil {
 			return Response(kind, corrID, 400, "bad request")
 		}
-		if err := validate.Struct(&data); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		return handleTaskGet(state, &req.Head, &data, now)
+		return handleTaskGet(state, &req.Head, data, now)
 
 	case "task.create":
-		var data TaskCreateData
-		if err := json.Unmarshal(req.Data, &data); err != nil {
+		data, err := decode[TaskCreateData](req.Data, &req.Head)
+		if err != nil {
 			return Response(kind, corrID, 400, "bad request")
 		}
-		if err := validate.Struct(&data); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		var actionReq RawRequest
-		if err := json.Unmarshal(data.Action, &actionReq); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		var actionData PromiseCreateData
-		if err := json.Unmarshal(actionReq.Data, &actionData); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		if err := validate.Struct(&actionData); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		if actionData.Tags == nil || actionData.Tags["resonate:target"] == "" {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		if req.Head.Origin != "" && actionData.Tags["resonate:origin"] != "" &&
-			req.Head.Origin != actionData.Tags["resonate:origin"] {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		return handleTaskCreate(state, &req.Head, &data, now)
+		return handleTaskCreate(state, &req.Head, data, now)
 
 	case "task.acquire":
-		var data TaskAcquireData
-		if err := json.Unmarshal(req.Data, &data); err != nil {
+		data, err := decode[TaskAcquireData](req.Data, &req.Head)
+		if err != nil {
 			return Response(kind, corrID, 400, "bad request")
 		}
-		if err := validate.Struct(&data); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		return handleTaskAcquire(state, &req.Head, &data, now)
+		return handleTaskAcquire(state, &req.Head, data, now)
 
 	case "task.release":
-		var data TaskReleaseData
-		if err := json.Unmarshal(req.Data, &data); err != nil {
+		data, err := decode[TaskReleaseData](req.Data, &req.Head)
+		if err != nil {
 			return Response(kind, corrID, 400, "bad request")
 		}
-		if err := validate.Struct(&data); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		return handleTaskRelease(state, &req.Head, &data, now)
+		return handleTaskRelease(state, &req.Head, data, now)
 
 	case "task.suspend":
-		var data TaskSuspendData
-		if err := json.Unmarshal(req.Data, &data); err != nil {
+		data, err := decode[TaskSuspendData](req.Data, &req.Head)
+		if err != nil {
 			return Response(kind, corrID, 400, "bad request")
 		}
-		if err := validate.Struct(&data); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		for _, rawAction := range data.Actions {
-			var actionReq RawRequest
-			if err := json.Unmarshal(rawAction, &actionReq); err != nil {
-				return Response(kind, corrID, 400, "bad request")
-			}
-			var actionData PromiseRegisterCallbackData
-			if err := json.Unmarshal(actionReq.Data, &actionData); err != nil {
-				return Response(kind, corrID, 400, "bad request")
-			}
-			if err := validate.Struct(&actionData); err != nil {
-				return Response(kind, corrID, 400, "bad request")
-			}
-			if actionData.Awaiter != data.ID {
-				return Response(kind, corrID, 400, "bad request")
-			}
-			if actionData.Awaited == data.ID {
-				return Response(kind, corrID, 400, "bad request")
-			}
-		}
-		return handleTaskSuspend(state, &req.Head, &data, now)
+		return handleTaskSuspend(state, &req.Head, data, now)
 
 	case "task.halt":
-		var data TaskHaltData
-		if err := json.Unmarshal(req.Data, &data); err != nil {
+		data, err := decode[TaskHaltData](req.Data, &req.Head)
+		if err != nil {
 			return Response(kind, corrID, 400, "bad request")
 		}
-		if err := validate.Struct(&data); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		return handleTaskHalt(state, &req.Head, &data, now)
+		return handleTaskHalt(state, &req.Head, data, now)
 
 	case "task.continue":
-		var data TaskContinueData
-		if err := json.Unmarshal(req.Data, &data); err != nil {
+		data, err := decode[TaskContinueData](req.Data, &req.Head)
+		if err != nil {
 			return Response(kind, corrID, 400, "bad request")
 		}
-		if err := validate.Struct(&data); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		return handleTaskContinue(state, &req.Head, &data, now)
+		return handleTaskContinue(state, &req.Head, data, now)
 
 	case "task.fulfill":
-		var data TaskFulfillData
-		if err := json.Unmarshal(req.Data, &data); err != nil {
+		data, err := decode[TaskFulfillData](req.Data, &req.Head)
+		if err != nil {
 			return Response(kind, corrID, 400, "bad request")
 		}
-		if err := validate.Struct(&data); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		var actionReq RawRequest
-		if err := json.Unmarshal(data.Action, &actionReq); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		var actionData PromiseSettleData
-		if err := json.Unmarshal(actionReq.Data, &actionData); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		if err := validate.Struct(&actionData); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		if actionData.ID != data.ID {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		return handleTaskFulfill(state, &req.Head, &data, now)
+		return handleTaskFulfill(state, &req.Head, data, now)
 
 	case "task.fence":
-		var data TaskFenceData
-		if err := json.Unmarshal(req.Data, &data); err != nil {
+		data, err := decode[TaskFenceData](req.Data, &req.Head)
+		if err != nil {
 			return Response(kind, corrID, 400, "bad request")
 		}
-		if err := validate.Struct(&data); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		var actionReq RawRequest
-		if err := json.Unmarshal(data.Action, &actionReq); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		switch actionReq.Kind {
-		case "promise.create":
-			var actionData PromiseCreateData
-			if err := json.Unmarshal(actionReq.Data, &actionData); err != nil {
-				return Response(kind, corrID, 400, "bad request")
-			}
-			if err := validate.Struct(&actionData); err != nil {
-				return Response(kind, corrID, 400, "bad request")
-			}
-			if actionData.ID == data.ID {
-				return Response(kind, corrID, 400, "bad request")
-			}
-			if actionReq.Head.Origin != "" && actionData.Tags["resonate:origin"] != "" &&
-				actionReq.Head.Origin != actionData.Tags["resonate:origin"] {
-				return Response(kind, corrID, 400, "bad request")
-			}
-		case "promise.settle":
-			var actionData PromiseSettleData
-			if err := json.Unmarshal(actionReq.Data, &actionData); err != nil {
-				return Response(kind, corrID, 400, "bad request")
-			}
-			if err := validate.Struct(&actionData); err != nil {
-				return Response(kind, corrID, 400, "bad request")
-			}
-			if actionData.ID == data.ID {
-				return Response(kind, corrID, 400, "bad request")
-			}
-		default:
-			return Response(kind, corrID, 400, "bad request")
-		}
-		return handleTaskFence(state, &req.Head, &data, now)
+		return handleTaskFence(state, &req.Head, data, now)
 
 	case "task.heartbeat":
-		var data TaskHeartbeatData
-		if err := json.Unmarshal(req.Data, &data); err != nil {
+		data, err := decode[TaskHeartbeatData](req.Data, &req.Head)
+		if err != nil {
 			return Response(kind, corrID, 400, "bad request")
 		}
-		if err := validate.Struct(&data); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		return handleTaskHeartbeat(state, &req.Head, &data, now)
+		return handleTaskHeartbeat(state, &req.Head, data, now)
 
 	case "task.timeout":
+		// Broker-scheduled message with no client to answer: bad input is
+		// dropped rather than answered with a 400, so this stays hand-rolled.
 		var data TaskTimeoutData
 		if err := json.Unmarshal(req.Data, &data); err != nil {
 			return nil
@@ -269,36 +163,29 @@ func Dispatch(state *OriginState, req *RawRequest, headers nats.Header, js nats.
 		return handleTaskTimeout(state, &req.Head, &data, now)
 
 	case "schedule.get":
-		var data ScheduleGetData
-		if err := json.Unmarshal(req.Data, &data); err != nil {
+		data, err := decode[ScheduleGetData](req.Data, &req.Head)
+		if err != nil {
 			return Response(kind, corrID, 400, "bad request")
 		}
-		if err := validate.Struct(&data); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		return handleScheduleGet(state, &req.Head, &data, now)
+		return handleScheduleGet(state, &req.Head, data, now)
 
 	case "schedule.create":
-		var data ScheduleCreateData
-		if err := json.Unmarshal(req.Data, &data); err != nil {
+		data, err := decode[ScheduleCreateData](req.Data, &req.Head)
+		if err != nil {
 			return Response(kind, corrID, 400, "bad request")
 		}
-		if err := validate.Struct(&data); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		return handleScheduleCreate(state, &req.Head, &data, now)
+		return handleScheduleCreate(state, &req.Head, data, now)
 
 	case "schedule.delete":
-		var data ScheduleDeleteData
-		if err := json.Unmarshal(req.Data, &data); err != nil {
+		data, err := decode[ScheduleDeleteData](req.Data, &req.Head)
+		if err != nil {
 			return Response(kind, corrID, 400, "bad request")
 		}
-		if err := validate.Struct(&data); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		return handleScheduleDelete(state, &req.Head, &data, now)
+		return handleScheduleDelete(state, &req.Head, data, now)
 
 	case "schedule.timeout":
+		// Broker-scheduled message with no client to answer: bad input is
+		// dropped rather than answered with a 400, so this stays hand-rolled.
 		var data ScheduleTimeoutData
 		if err := json.Unmarshal(req.Data, &data); err != nil {
 			return nil
@@ -331,17 +218,11 @@ func Dispatch(state *OriginState, req *RawRequest, headers nats.Header, js nats.
 		if !debug {
 			return Response(kind, corrID, 501, "not implemented")
 		}
-		var data DebugTickData
-		if err := json.Unmarshal(req.Data, &data); err != nil {
+		data, err := decode[DebugTickData](req.Data, &req.Head)
+		if err != nil {
 			return Response(kind, corrID, 400, "bad request")
 		}
-		if err := validate.Struct(&data); err != nil {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		if req.Head.DebugTime != nil && data.Time != *req.Head.DebugTime {
-			return Response(kind, corrID, 400, "bad request")
-		}
-		return handleDebugTick(kv, &req.Head, &data)
+		return handleDebugTick(kv, &req.Head, data)
 
 	case "debug.snap":
 		if !debug {

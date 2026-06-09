@@ -1,12 +1,13 @@
 package internal
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 
-	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 // kvKey encodes an arbitrary origin string to a NATS KV-safe key.
@@ -134,13 +135,15 @@ type cacheEntry struct {
 
 var ErrCASConflict = errors.New("cas conflict")
 
-func LoadState(kv nats.KeyValue, cache map[string]*cacheEntry, origin string) (*OriginState, uint64, error) {
+// LoadState returns the origin's state and KV revision, from cache when present.
+// A missing key yields a fresh empty state at revision 0.
+func LoadState(kv jetstream.KeyValue, cache map[string]*cacheEntry, origin string) (*OriginState, uint64, error) {
 	if e, ok := cache[origin]; ok {
 		return e.state, e.revision, nil
 	}
 
-	entry, err := kv.Get(kvKey(origin))
-	if errors.Is(err, nats.ErrKeyNotFound) {
+	entry, err := kv.Get(context.Background(), kvKey(origin))
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
 		state := newOriginState(origin)
 		cache[origin] = &cacheEntry{state: state, revision: 0}
 		return state, 0, nil
@@ -181,20 +184,23 @@ func LoadState(kv nats.KeyValue, cache map[string]*cacheEntry, origin string) (*
 	return &state, rev, nil
 }
 
-func SaveState(kv nats.KeyValue, cache map[string]*cacheEntry, origin string, state *OriginState, revision uint64) (uint64, error) {
+// SaveState persists the origin's state with a CAS write against revision (a create
+// when revision is 0) and updates the cache. Returns ErrCASConflict on a lost race.
+func SaveState(kv jetstream.KeyValue, cache map[string]*cacheEntry, origin string, state *OriginState, revision uint64) (uint64, error) {
 	data, err := json.Marshal(state)
 	if err != nil {
 		return 0, fmt.Errorf("marshal: %w", err)
 	}
 
+	ctx := context.Background()
 	var newRev uint64
 	if revision == 0 {
-		newRev, err = kv.Create(kvKey(origin), data)
+		newRev, err = kv.Create(ctx, kvKey(origin), data)
 	} else {
-		newRev, err = kv.Update(kvKey(origin), data, revision)
+		newRev, err = kv.Update(ctx, kvKey(origin), data, revision)
 	}
 	if err != nil {
-		if errors.Is(err, nats.ErrKeyExists) {
+		if errors.Is(err, jetstream.ErrKeyExists) {
 			return 0, ErrCASConflict
 		}
 		return 0, fmt.Errorf("kv write: %w", err)

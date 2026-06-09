@@ -85,9 +85,9 @@ var tasksGetCmd = &cobra.Command{
 	Short: "Get a task",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		natsURL, origin, authToken := getClientFlags(cmd)
+		natsURL, origin := getClientFlags(cmd)
 		data, _ := json.Marshal(map[string]string{"id": args[0]})
-		resp, err := send(natsURL, origin, authToken, Envelope{Kind: "task.get", Data: data})
+		resp, err := send(natsURL, origin, Envelope{Kind: "task.get", Data: data})
 		return printResponse(resp, err)
 	},
 }
@@ -97,7 +97,7 @@ var tasksCreateCmd = &cobra.Command{
 	Short: "Create a task with an associated promise",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		natsURL, origin, authToken := getClientFlags(cmd)
+		natsURL, origin := getClientFlags(cmd)
 
 		pid, _ := cmd.Flags().GetString("pid")
 		ttl, _ := cmd.Flags().GetDuration("ttl")
@@ -132,7 +132,7 @@ var tasksCreateCmd = &cobra.Command{
 			TTL:    int64(ttl / time.Millisecond),
 			Action: action,
 		})
-		resp, err := send(natsURL, origin, authToken, Envelope{Kind: "task.create", Data: data})
+		resp, err := send(natsURL, origin, Envelope{Kind: "task.create", Data: data})
 		return printResponse(resp, err)
 	},
 }
@@ -142,7 +142,7 @@ var tasksAcquireCmd = &cobra.Command{
 	Short: "Acquire a task",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		natsURL, origin, authToken := getClientFlags(cmd)
+		natsURL, origin := getClientFlags(cmd)
 
 		version, _ := cmd.Flags().GetInt("version")
 		pid, _ := cmd.Flags().GetString("pid")
@@ -160,7 +160,7 @@ var tasksAcquireCmd = &cobra.Command{
 			PID:     pid,
 			TTL:     int64(ttl / time.Millisecond),
 		})
-		resp, err := send(natsURL, origin, authToken, Envelope{Kind: "task.acquire", Data: data})
+		resp, err := send(natsURL, origin, Envelope{Kind: "task.acquire", Data: data})
 		return printResponse(resp, err)
 	},
 }
@@ -170,7 +170,7 @@ var tasksReleaseCmd = &cobra.Command{
 	Short: "Release a task",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		natsURL, origin, authToken := getClientFlags(cmd)
+		natsURL, origin := getClientFlags(cmd)
 		version, _ := cmd.Flags().GetInt("version")
 
 		type payload struct {
@@ -178,7 +178,7 @@ var tasksReleaseCmd = &cobra.Command{
 			Version int    `json:"version"`
 		}
 		data, _ := json.Marshal(payload{ID: args[0], Version: version})
-		resp, err := send(natsURL, origin, authToken, Envelope{Kind: "task.release", Data: data})
+		resp, err := send(natsURL, origin, Envelope{Kind: "task.release", Data: data})
 		return printResponse(resp, err)
 	},
 }
@@ -188,7 +188,7 @@ var tasksHeartbeatCmd = &cobra.Command{
 	Short: "Send a heartbeat for acquired tasks",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		natsURL, origin, authToken := getClientFlags(cmd)
+		natsURL, origin := getClientFlags(cmd)
 
 		pid, _ := cmd.Flags().GetString("pid")
 		taskRefs, _ := cmd.Flags().GetStringArray("task")
@@ -211,7 +211,7 @@ var tasksHeartbeatCmd = &cobra.Command{
 			Tasks []taskItem `json:"tasks"`
 		}
 		data, _ := json.Marshal(payload{PID: pid, Tasks: items})
-		resp, err := send(natsURL, origin, authToken, Envelope{Kind: "task.heartbeat", Data: data})
+		resp, err := send(natsURL, origin, Envelope{Kind: "task.heartbeat", Data: data})
 		return printResponse(resp, err)
 	},
 }
@@ -221,7 +221,7 @@ var tasksFulfillCmd = &cobra.Command{
 	Short: "Fulfill a task by settling its promise",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		natsURL, origin, authToken := getClientFlags(cmd)
+		natsURL, origin := getClientFlags(cmd)
 
 		version, _ := cmd.Flags().GetInt("version")
 		state, _ := cmd.Flags().GetString("state")
@@ -246,7 +246,7 @@ var tasksFulfillCmd = &cobra.Command{
 			Action  json.RawMessage `json:"action"`
 		}
 		data, _ := json.Marshal(payload{ID: args[0], Version: version, Action: action})
-		resp, err := send(natsURL, origin, authToken, Envelope{Kind: "task.fulfill", Data: data})
+		resp, err := send(natsURL, origin, Envelope{Kind: "task.fulfill", Data: data})
 		return printResponse(resp, err)
 	},
 }
@@ -256,7 +256,7 @@ var tasksSuspendCmd = &cobra.Command{
 	Short: "Suspend a task, waiting on promises",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		natsURL, origin, authToken := getClientFlags(cmd)
+		natsURL, origin := getClientFlags(cmd)
 
 		version, _ := cmd.Flags().GetInt("version")
 		onPromises, _ := cmd.Flags().GetStringArray("on")
@@ -278,7 +278,7 @@ var tasksSuspendCmd = &cobra.Command{
 			Actions []json.RawMessage `json:"actions"`
 		}
 		data, _ := json.Marshal(payload{ID: args[0], Version: version, Actions: actions})
-		resp, err := send(natsURL, origin, authToken, Envelope{Kind: "task.suspend", Data: data})
+		resp, err := send(natsURL, origin, Envelope{Kind: "task.suspend", Data: data})
 		return printResponse(resp, err)
 	},
 }
@@ -288,7 +288,7 @@ var tasksFenceCmd = &cobra.Command{
 	Short: "Execute an action fenced by a task version",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		natsURL, origin, authToken := getClientFlags(cmd)
+		natsURL, origin := getClientFlags(cmd)
 
 		version, _ := cmd.Flags().GetInt("version")
 		actionStr, _ := cmd.Flags().GetString("action")
@@ -303,7 +303,7 @@ var tasksFenceCmd = &cobra.Command{
 			Version: version,
 			Action:  json.RawMessage(actionStr),
 		})
-		resp, err := send(natsURL, origin, authToken, Envelope{Kind: "task.fence", Data: data})
+		resp, err := send(natsURL, origin, Envelope{Kind: "task.fence", Data: data})
 		return printResponse(resp, err)
 	},
 }
@@ -313,9 +313,9 @@ var tasksHaltCmd = &cobra.Command{
 	Short: "Halt a task",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		natsURL, origin, authToken := getClientFlags(cmd)
+		natsURL, origin := getClientFlags(cmd)
 		data, _ := json.Marshal(map[string]string{"id": args[0]})
-		resp, err := send(natsURL, origin, authToken, Envelope{Kind: "task.halt", Data: data})
+		resp, err := send(natsURL, origin, Envelope{Kind: "task.halt", Data: data})
 		return printResponse(resp, err)
 	},
 }
@@ -325,9 +325,9 @@ var tasksContinueCmd = &cobra.Command{
 	Short: "Continue a halted task",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		natsURL, origin, authToken := getClientFlags(cmd)
+		natsURL, origin := getClientFlags(cmd)
 		data, _ := json.Marshal(map[string]string{"id": args[0]})
-		resp, err := send(natsURL, origin, authToken, Envelope{Kind: "task.continue", Data: data})
+		resp, err := send(natsURL, origin, Envelope{Kind: "task.continue", Data: data})
 		return printResponse(resp, err)
 	},
 }

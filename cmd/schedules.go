@@ -36,9 +36,9 @@ var schedulesGetCmd = &cobra.Command{
 	Short: "Get a schedule",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		natsURL, origin, authToken := getClientFlags(cmd)
+		natsURL, origin := getClientFlags(cmd)
 		data, _ := json.Marshal(map[string]string{"id": args[0]})
-		resp, err := send(natsURL, origin, authToken, Envelope{Kind: "schedule.get", Data: data})
+		resp, err := send(natsURL, origin, Envelope{Kind: "schedule.get", Data: data})
 		return printResponse(resp, err)
 	},
 }
@@ -48,7 +48,7 @@ var schedulesCreateCmd = &cobra.Command{
 	Short: "Create a schedule",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		natsURL, origin, authToken := getClientFlags(cmd)
+		natsURL, origin := getClientFlags(cmd)
 
 		cron, _ := cmd.Flags().GetString("cron")
 		promiseID, _ := cmd.Flags().GetString("promise-id")
@@ -74,7 +74,7 @@ var schedulesCreateCmd = &cobra.Command{
 			PromiseParam:   clientValue{Headers: parseKeyValues(paramHeaders), Data: paramData},
 			PromiseTags:    parseKeyValues(tags),
 		})
-		resp, err := send(natsURL, origin, authToken, Envelope{Kind: "schedule.create", Data: data})
+		resp, err := send(natsURL, origin, Envelope{Kind: "schedule.create", Data: data})
 		return printResponse(resp, err)
 	},
 }
@@ -84,9 +84,9 @@ var schedulesDeleteCmd = &cobra.Command{
 	Short: "Delete a schedule",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		natsURL, origin, authToken := getClientFlags(cmd)
+		natsURL, origin := getClientFlags(cmd)
 		data, _ := json.Marshal(map[string]string{"id": args[0]})
-		resp, err := send(natsURL, origin, authToken, Envelope{Kind: "schedule.delete", Data: data})
+		resp, err := send(natsURL, origin, Envelope{Kind: "schedule.delete", Data: data})
 		return printResponse(resp, err)
 	},
 }
