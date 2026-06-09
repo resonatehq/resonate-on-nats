@@ -202,14 +202,18 @@ func handleDebugTick(kv nats.KeyValue, head *RequestHead, data *DebugTickData) [
 			}
 		}
 
-		// Flush schedule-fired promise.create outgoing messages to their target origin
-		// partitions. In the real system publishMessages + processMessage handles this
-		// over NATS; here we apply them synchronously via applyToOriginKV.
-		// Non-promise.create messages (task execute, unblock, etc.) are left intact.
+		// Flush confirmed-publish outgoing messages to their target origin partitions.
+		// In the real system publishMessages + processMessage handles this over NATS;
+		// here we apply them synchronously via applyToOriginKV.
+		// Non-confirmed messages (task execute, unblock, etc.) are left intact.
 		remaining := state.Messages[:0]
 		for _, msg := range state.Messages {
+			if !msg.Confirm {
+				remaining = append(remaining, msg)
+				continue
+			}
 			var req RawRequest
-			if err := json.Unmarshal(msg.Message, &req); err != nil || req.Kind != "promise.create" {
+			if err := json.Unmarshal(msg.Message, &req); err != nil {
 				remaining = append(remaining, msg)
 				continue
 			}

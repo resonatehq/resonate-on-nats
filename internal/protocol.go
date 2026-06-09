@@ -262,6 +262,7 @@ type OutgoingMessage struct {
 	Address string            `json:"address"`
 	Headers map[string]string `json:"headers,omitempty"`
 	Message json.RawMessage   `json:"message"`
+	Confirm bool              `json:"confirm,omitempty"`
 }
 
 type OutgoingTimeout struct {

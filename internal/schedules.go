@@ -201,9 +201,11 @@ func handleScheduleTimeout(state *OriginState, head *RequestHead, data *Schedule
 
 	addr := "nats://" + SubjectPrefix + "." + promiseID
 	state.Messages = append(state.Messages, OutgoingMessage{
+		Key:     fmt.Sprintf("schedule.timeout:%s:%d", ss.ID, firedAt),
 		Address: addr,
 		Headers: map[string]string{"Resonate-Reply-To": "resonate.internal.noreply"},
 		Message: reqJSON,
+		Confirm: true,
 	})
 	return nil
 }

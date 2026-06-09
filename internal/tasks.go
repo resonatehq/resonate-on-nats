@@ -1,7 +1,9 @@
 package internal
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -141,8 +143,8 @@ type innerActionRes struct {
 }
 
 type fenceResData struct {
-	Action  innerActionRes `json:"action"`
-	Preload []*Promise     `json:"preload"`
+	Action  *innerActionRes `json:"action,omitempty"`
+	Preload []*Promise      `json:"preload"`
 }
 
 // handleTaskGet implements transitions 1–6.
@@ -443,6 +445,20 @@ func handleTaskFence(state *OriginState, head *RequestHead, data *TaskFenceData,
 		return Response("task.fence", head.CorrID, 400, "bad action")
 	}
 
+	if actionReq.Head.Origin != "" && actionReq.Head.Origin != state.Origin {
+		addr := "nats://" + SubjectPrefix + "." + base64.RawURLEncoding.EncodeToString([]byte(actionReq.Head.Origin))
+		state.Messages = append(state.Messages, OutgoingMessage{
+			Key:     fmt.Sprintf("%s:%s:%s", actionReq.Kind, data.ID, actionReq.Head.CorrID),
+			Address: addr,
+			Headers: map[string]string{"Resonate-Reply-To": "resonate.internal.noreply"},
+			Message: data.Action,
+			Confirm: true,
+		})
+		return Response("task.fence", head.CorrID, 200, fenceResData{
+			Preload: preloadPromises(state, data.ID),
+		})
+	}
+
 	var actionStatus int
 	var actionPromise *storedPromise
 
@@ -476,7 +492,7 @@ func handleTaskFence(state *OriginState, head *RequestHead, data *TaskFenceData,
 		ap = actionPromise.toPromise()
 	}
 	return Response("task.fence", head.CorrID, 200, fenceResData{
-		Action: innerActionRes{
+		Action: &innerActionRes{
 			Kind: actionReq.Kind,
 			Head: ResponseHead{CorrID: head.CorrID, Status: actionStatus, Version: Version},
 			Data: promiseData{Promise: ap},

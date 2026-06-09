@@ -185,7 +185,7 @@ func processMessage(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue, c
 
 	// --- outbox flush (outside retry loop) ---
 	if !debugMode.Load() {
-		if err := publishMessages(nc, state.Messages); err != nil {
+		if err := publishMessages(nc, js, state.Messages); err != nil {
 			slog.Error("publishMessages", "err", err)
 			msg.Nak()
 			return
@@ -243,7 +243,7 @@ func flushAllOutboxes(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue)
 		if len(state.Messages) == 0 && len(state.Timeouts) == 0 {
 			continue
 		}
-		if err := publishMessages(nc, state.Messages); err != nil {
+		if err := publishMessages(nc, js, state.Messages); err != nil {
 			slog.Error("flushAllOutboxes: publishMessages", "origin", origin, "err", err)
 			continue
 		}
@@ -260,9 +260,9 @@ func flushAllOutboxes(nc *nats.Conn, js nats.JetStreamContext, kv nats.KeyValue)
 }
 
 // publishMessages publishes each message to its target NATS subject.
-// If the address URL contains a "reply" query parameter, it is set as the
-// Resonate-Reply-To header (used for server-internal fire-and-forget messages).
-func publishMessages(nc *nats.Conn, msgs []OutgoingMessage) error {
+// If m.Confirm is true, js.PublishMsg is used and blocks until a PubAck is received;
+// otherwise nc.PublishMsg is used (fire-and-forget).
+func publishMessages(nc *nats.Conn, js nats.JetStreamContext, msgs []OutgoingMessage) error {
 	for _, m := range msgs {
 		u, err := url.Parse(m.Address)
 		if err != nil || u.Scheme != "nats" || u.Host == "" {
@@ -275,8 +275,14 @@ func publishMessages(nc *nats.Conn, msgs []OutgoingMessage) error {
 			natsMsg.Header.Set(k, v)
 		}
 		natsMsg.Data = m.Message
-		if err := nc.PublishMsg(natsMsg); err != nil {
-			return err
+		if m.Confirm {
+			if _, err := js.PublishMsg(natsMsg); err != nil {
+				return err
+			}
+		} else {
+			if err := nc.PublishMsg(natsMsg); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
