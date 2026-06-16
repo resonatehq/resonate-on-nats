@@ -40,7 +40,11 @@ func runDev(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("create temp dir: %w", err)
 	}
-	defer os.RemoveAll(storeDir)
+	defer func() {
+		if err := os.RemoveAll(storeDir); err != nil {
+			slog.Warn("remove temp dir", "err", err)
+		}
+	}()
 
 	srv, err := natsserver.NewServer(&natsserver.Options{
 		JetStream: true,

@@ -106,7 +106,9 @@ func processMessage(nc *nats.Conn, js jetstream.JetStream, kv jetstream.KeyValue
 
 	replyTo := msg.Headers().Get("Resonate-Reply-To")
 	if replyTo == "" {
-		msg.Term()
+		if err := msg.Term(); err != nil {
+			slog.Warn("msg term", "err", err)
+		}
 		return
 	}
 
@@ -115,7 +117,9 @@ func processMessage(nc *nats.Conn, js jetstream.JetStream, kv jetstream.KeyValue
 		if err := nc.Publish(replyTo, Response(req.Kind, req.Head.CorrID, 400, "bad request")); err != nil {
 			slog.Error("publish", "err", err)
 		}
-		msg.Term()
+		if err := msg.Term(); err != nil {
+			slog.Warn("msg term", "err", err)
+		}
 		return
 	}
 
@@ -124,7 +128,9 @@ func processMessage(nc *nats.Conn, js jetstream.JetStream, kv jetstream.KeyValue
 		if err := nc.Publish(replyTo, Response(req.Kind, req.Head.CorrID, 400, "bad request")); err != nil {
 			slog.Error("publish", "err", err)
 		}
-		msg.Term()
+		if err := msg.Term(); err != nil {
+			slog.Warn("msg term", "err", err)
+		}
 		return
 	}
 
@@ -132,7 +138,9 @@ func processMessage(nc *nats.Conn, js jetstream.JetStream, kv jetstream.KeyValue
 		if err := nc.Publish(replyTo, Response(req.Kind, req.Head.CorrID, 400, "bad request")); err != nil {
 			slog.Error("publish", "err", err)
 		}
-		msg.Term()
+		if err := msg.Term(); err != nil {
+			slog.Warn("msg term", "err", err)
+		}
 		return
 	}
 
@@ -140,7 +148,9 @@ func processMessage(nc *nats.Conn, js jetstream.JetStream, kv jetstream.KeyValue
 		if err := nc.Publish(replyTo, Response(req.Kind, req.Head.CorrID, 400, "bad request")); err != nil {
 			slog.Error("publish", "err", err)
 		}
-		msg.Term()
+		if err := msg.Term(); err != nil {
+			slog.Warn("msg term", "err", err)
+		}
 		return
 	}
 
@@ -161,7 +171,9 @@ func processMessage(nc *nats.Conn, js jetstream.JetStream, kv jetstream.KeyValue
 		var err error
 		state, revision, err = LoadState(kv, cache, origin)
 		if err != nil {
-			msg.Nak()
+			if err := msg.Nak(); err != nil {
+				slog.Warn("msg nak", "err", err)
+			}
 			return
 		}
 		state.serverURL = serverURL
@@ -174,13 +186,17 @@ func processMessage(nc *nats.Conn, js jetstream.JetStream, kv jetstream.KeyValue
 			continue
 		}
 		if err != nil {
-			msg.Nak()
+			if err := msg.Nak(); err != nil {
+				slog.Warn("msg nak", "err", err)
+			}
 			return
 		}
 		break
 	}
 	if state == nil {
-		msg.Nak()
+		if err := msg.Nak(); err != nil {
+			slog.Warn("msg nak", "err", err)
+		}
 		return
 	}
 
@@ -188,19 +204,25 @@ func processMessage(nc *nats.Conn, js jetstream.JetStream, kv jetstream.KeyValue
 	if !debugMode.Load() {
 		if err := publishMessages(nc, js, state.Messages); err != nil {
 			slog.Error("publishMessages", "err", err)
-			msg.Nak()
+			if err := msg.Nak(); err != nil {
+				slog.Warn("msg nak", "err", err)
+			}
 			return
 		}
 		if err := publishTimeouts(js, state.Timeouts); err != nil {
 			slog.Error("publishTimeouts", "err", err)
-			msg.Nak()
+			if err := msg.Nak(); err != nil {
+				slog.Warn("msg nak", "err", err)
+			}
 			return
 		}
 		state.Messages = []OutgoingMessage{}
 		state.Timeouts = []OutgoingTimeout{}
 		if _, err := SaveState(kv, cache, origin, state, revision); err != nil {
 			slog.Error("SaveState (clear outbox)", "err", err)
-			msg.Nak()
+			if err := msg.Nak(); err != nil {
+				slog.Warn("msg nak", "err", err)
+			}
 			return
 		}
 	}
@@ -211,7 +233,9 @@ func processMessage(nc *nats.Conn, js jetstream.JetStream, kv jetstream.KeyValue
 			slog.Error("publish", "err", err)
 		}
 	}
-	msg.Ack()
+	if err := msg.Ack(); err != nil {
+		slog.Warn("msg ack", "err", err)
+	}
 
 	// Evict cache entry when root promise settles to bound memory.
 	if p, ok := state.Promises[origin]; ok && p.IsSettled() {

@@ -9,11 +9,15 @@ import (
 var validate = validator.New()
 
 func init() {
-	validate.RegisterValidation("no_null_bytes", func(fl validator.FieldLevel) bool {
+	if err := validate.RegisterValidation("no_null_bytes", func(fl validator.FieldLevel) bool {
 		return !strings.Contains(fl.Field().String(), "\x00")
-	})
-	validate.RegisterValidation("cron_fields", func(fl validator.FieldLevel) bool {
+	}); err != nil {
+		panic(err)
+	}
+	if err := validate.RegisterValidation("cron_fields", func(fl validator.FieldLevel) bool {
 		_, err := parseCron(fl.Field().String())
 		return err == nil
-	})
+	}); err != nil {
+		panic(err)
+	}
 }
