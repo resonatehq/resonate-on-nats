@@ -12,7 +12,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-// ---- snap response types ----
+// Snap response types
 
 type promiseSnap struct {
 	Promise
@@ -419,27 +419,3 @@ func handleDebugSnap(kv jetstream.KeyValue, head *RequestHead) []byte {
 	return Response("debug.snap", head.CorrID, 200, snap)
 }
 
-// initOriginState ensures all maps/slices in a loaded state are non-nil.
-func initOriginState(s *OriginState) {
-	if s.Promises == nil {
-		s.Promises = make(map[string]*storedPromise)
-	}
-	if s.Tasks == nil {
-		s.Tasks = make(map[string]*storedTask)
-	}
-	if s.Schedules == nil {
-		s.Schedules = make(map[string]*storedSchedule)
-	}
-	if s.Callbacks == nil {
-		s.Callbacks = make(map[string][]string)
-	}
-	if s.Listeners == nil {
-		s.Listeners = make(map[string][]string)
-	}
-	if s.Messages == nil {
-		s.Messages = []OutgoingMessage{}
-	}
-	if s.Timeouts == nil {
-		s.Timeouts = []OutgoingTimeout{}
-	}
-}

@@ -110,7 +110,6 @@ type PromiseGetData struct {
 	ID string `json:"id" validate:"required"`
 }
 
-// Validate implements validatable; PromiseGetData has no cross-field rules.
 func (d *PromiseGetData) Validate(*RequestHead) error { return nil }
 
 type PromiseCreateData struct {
@@ -135,7 +134,6 @@ type PromiseSettleData struct {
 	Value Value  `json:"value"`
 }
 
-// Validate implements validatable; PromiseSettleData has no cross-field rules.
 func (d *PromiseSettleData) Validate(*RequestHead) error { return nil }
 
 type PromiseRegisterCallbackData struct {
@@ -156,7 +154,6 @@ type PromiseRegisterListenerData struct {
 	Address string `json:"address" validate:"required"`
 }
 
-// Validate implements validatable; PromiseRegisterListenerData has no cross-field rules.
 func (d *PromiseRegisterListenerData) Validate(*RequestHead) error { return nil }
 
 // Task request data types
@@ -165,7 +162,6 @@ type TaskGetData struct {
 	ID string `json:"id" validate:"required"`
 }
 
-// Validate implements validatable; TaskGetData has no cross-field rules.
 func (d *TaskGetData) Validate(*RequestHead) error { return nil }
 
 type TaskCreateData struct {
@@ -201,7 +197,6 @@ type TaskAcquireData struct {
 	TTL     int64  `json:"ttl"     validate:"min=1"`
 }
 
-// Validate implements validatable; TaskAcquireData has no cross-field rules.
 func (d *TaskAcquireData) Validate(*RequestHead) error { return nil }
 
 type TaskReleaseData struct {
@@ -209,7 +204,6 @@ type TaskReleaseData struct {
 	Version *int   `json:"version" validate:"required,min=0"`
 }
 
-// Validate implements validatable; TaskReleaseData has no cross-field rules.
 func (d *TaskReleaseData) Validate(*RequestHead) error { return nil }
 
 type TaskSuspendData struct {
@@ -249,14 +243,12 @@ type TaskHaltData struct {
 	ID string `json:"id" validate:"required"`
 }
 
-// Validate implements validatable; TaskHaltData has no cross-field rules.
 func (d *TaskHaltData) Validate(*RequestHead) error { return nil }
 
 type TaskContinueData struct {
 	ID string `json:"id" validate:"required"`
 }
 
-// Validate implements validatable; TaskContinueData has no cross-field rules.
 func (d *TaskContinueData) Validate(*RequestHead) error { return nil }
 
 type TaskFulfillData struct {
@@ -340,7 +332,6 @@ type TaskHeartbeatData struct {
 	Tasks []HeartbeatItem `json:"tasks" validate:"required,dive"`
 }
 
-// Validate implements validatable; TaskHeartbeatData has no cross-field rules.
 func (d *TaskHeartbeatData) Validate(*RequestHead) error { return nil }
 
 // Schedule request data types
@@ -349,7 +340,6 @@ type ScheduleGetData struct {
 	ID string `json:"id" validate:"required"`
 }
 
-// Validate implements validatable; ScheduleGetData has no cross-field rules.
 func (d *ScheduleGetData) Validate(*RequestHead) error { return nil }
 
 type ScheduleCreateData struct {
@@ -361,14 +351,12 @@ type ScheduleCreateData struct {
 	PromiseTags    Tags   `json:"promiseTags"`
 }
 
-// Validate implements validatable; ScheduleCreateData has no cross-field rules.
 func (d *ScheduleCreateData) Validate(*RequestHead) error { return nil }
 
 type ScheduleDeleteData struct {
 	ID string `json:"id" validate:"required"`
 }
 
-// Validate implements validatable; ScheduleDeleteData has no cross-field rules.
 func (d *ScheduleDeleteData) Validate(*RequestHead) error { return nil }
 
 // Debug types
@@ -440,7 +428,7 @@ type OutgoingTimeout struct {
 	Message    json.RawMessage   `json:"message,omitempty"`
 }
 
-// ---- timeout request data types ----
+// Timeout request data types
 
 type PromiseTimeoutData struct {
 	ID        string `json:"id"`

@@ -20,7 +20,7 @@ import (
 // partitions is the total partition count (used for stream configuration); subscribe is the
 // subset of partition indices this instance handles (all partitions when nil or empty).
 // When debug is true, debug.* request kinds are enabled.
-func Serve(ctx context.Context, nc *nats.Conn, js jetstream.JetStream, partitions int, subscribe []int, debug bool) error {
+func Serve(ctx context.Context, nc *nats.Conn, js jetstream.JetStream, serverURL string, partitions int, subscribe []int, debug bool) error {
 	if len(subscribe) == 0 {
 		subscribe = make([]int, partitions)
 		for i := range subscribe {
@@ -46,7 +46,11 @@ func Serve(ctx context.Context, nc *nats.Conn, js jetstream.JetStream, partition
 			return fmt.Errorf("kv watch: %w", err)
 		}
 		go func() {
-			defer watcher.Stop() //nolint
+			defer func() {
+				if err := watcher.Stop(); err != nil {
+					slog.Warn("watcher stop", "err", err)
+				}
+			}()
 			for {
 				select {
 				case <-ctx.Done():
@@ -86,7 +90,7 @@ func Serve(ctx context.Context, nc *nats.Conn, js jetstream.JetStream, partition
 					continue
 				}
 				for msg := range batch.Messages() {
-					processMessage(nc, js, kv, cache, debug, &debugMode, msg)
+					processMessage(nc, js, kv, cache, debug, &debugMode, msg, serverURL)
 				}
 			}
 		}(cons)
@@ -97,7 +101,7 @@ func Serve(ctx context.Context, nc *nats.Conn, js jetstream.JetStream, partition
 	return nil
 }
 
-func processMessage(nc *nats.Conn, js jetstream.JetStream, kv jetstream.KeyValue, cache map[string]*cacheEntry, debug bool, debugMode *atomic.Bool, msg jetstream.Msg) {
+func processMessage(nc *nats.Conn, js jetstream.JetStream, kv jetstream.KeyValue, cache map[string]*cacheEntry, debug bool, debugMode *atomic.Bool, msg jetstream.Msg, serverURL string) {
 	slog.Debug("message received", "body", string(msg.Data()))
 
 	replyTo := msg.Headers().Get("Resonate-Reply-To")
@@ -160,6 +164,7 @@ func processMessage(nc *nats.Conn, js jetstream.JetStream, kv jetstream.KeyValue
 			msg.Nak()
 			return
 		}
+		state.serverURL = serverURL
 
 		resp = Dispatch(state, &req, msg.Headers(), js, kv, now, debug)
 

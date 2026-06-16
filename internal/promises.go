@@ -68,7 +68,7 @@ func settlePromise(state *OriginState, sp *storedPromise, newState string, value
 				task.State = "pending"
 				expiresAt := now + TaskRetryTTL
 				task.TimeoutAt = &expiresAt
-				appendExecuteMsg(state, task)
+				upsertExecuteMsg(state, task)
 				appendTaskTimeout(state, task, TaskTimeoutTypeRetry)
 			}
 		}
@@ -77,7 +77,7 @@ func settlePromise(state *OriginState, sp *storedPromise, newState string, value
 
 	// Send(Unblock): upsert UnblockMsg for each listener address.
 	for _, addr := range state.Listeners[sp.ID] {
-		appendUnblockMsg(state, sp, addr)
+		upsertUnblockMsg(state, sp, addr)
 	}
 	delete(state.Listeners, sp.ID)
 }
@@ -155,14 +155,14 @@ func applyPromiseCreate(state *OriginState, data *PromiseCreateData, createdAt, 
 
 	if now < *data.TimeoutAt {
 		// t < o: create pending promise (rows 10, 24, 38, 52).
-		sp := &storedPromise{
+		sp := &storedPromise{Promise: Promise{
 			ID:        data.ID,
 			State:     "pending",
 			Param:     data.Param,
 			Tags:      data.Tags,
 			TimeoutAt: *data.TimeoutAt,
 			CreatedAt: createdAt,
-		}
+		}}
 		state.Promises[data.ID] = sp
 		appendPromiseTimeout(state, sp)
 		if hasTarget {
@@ -190,7 +190,7 @@ func applyPromiseCreate(state *OriginState, data *PromiseCreateData, createdAt, 
 		newState = "resolved"
 	}
 	settled := *data.TimeoutAt
-	sp := &storedPromise{
+	sp := &storedPromise{Promise: Promise{
 		ID:        data.ID,
 		State:     newState,
 		Param:     data.Param,
@@ -198,7 +198,7 @@ func applyPromiseCreate(state *OriginState, data *PromiseCreateData, createdAt, 
 		TimeoutAt: *data.TimeoutAt,
 		CreatedAt: min(createdAt, *data.TimeoutAt),
 		SettledAt: &settled,
-	}
+	}}
 	state.Promises[data.ID] = sp
 	if hasTarget {
 		st := &storedTask{
@@ -231,7 +231,7 @@ func applyPromiseSettle(state *OriginState, data *PromiseSettleData, now int64) 
 func handlePromiseCreate(state *OriginState, head *RequestHead, data *PromiseCreateData, now int64) []byte {
 	sp, task, created := applyPromiseCreate(state, data, now, now)
 	if created && task != nil && task.State == "pending" {
-		appendExecuteMsg(state, task)
+		upsertExecuteMsg(state, task)
 	}
 	return Response("promise.create", head.CorrID, 200, promiseData{Promise: sp.toPromise()})
 }

@@ -64,5 +64,5 @@ func runServe(cmd *cobra.Command, args []string) error {
 	}()
 
 	fmt.Println("Server started. Press Ctrl+C to stop.")
-	return internal.Serve(ctx, nc, js, partitions, subscribe, debugFlag)
+	return internal.Serve(ctx, nc, js, natsURL, partitions, subscribe, debugFlag)
 }

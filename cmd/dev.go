@@ -47,7 +47,6 @@ func runDev(cmd *cobra.Command, args []string) error {
 		StoreDir:  storeDir,
 		Port:      port,
 		NoLog:     true,
-		// NoSigs:    true,
 	})
 	if err != nil {
 		return fmt.Errorf("new nats server: %w", err)
@@ -89,5 +88,5 @@ func runDev(cmd *cobra.Command, args []string) error {
 
 	fmt.Println("Resonate dev server started (embedded NATS, fresh store).")
 	fmt.Println("Debug endpoints enabled. Press Ctrl+C to stop.")
-	return internal.Serve(ctx, nc, js, partitions, subscribe, debugFlag)
+	return internal.Serve(ctx, nc, js, srv.ClientURL(), partitions, subscribe, debugFlag)
 }

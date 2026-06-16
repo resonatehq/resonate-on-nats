@@ -20,36 +20,11 @@ func kvKey(origin string) string {
 
 // storedPromise is the KV-persisted form of a promise.
 type storedPromise struct {
-	ID        string            `json:"id"`
-	State     string            `json:"state"`
-	Param     Value             `json:"param"`
-	Value     Value             `json:"value"`
-	Tags      map[string]string `json:"tags"`
-	TimeoutAt int64             `json:"timeoutAt"`
-	CreatedAt int64             `json:"createdAt"`
-	SettledAt *int64            `json:"settledAt,omitempty"`
-}
-
-func (sp *storedPromise) IsPending() bool { return sp.State == "pending" }
-func (sp *storedPromise) IsSettled() bool { return sp.State != "pending" }
-func (sp *storedPromise) HasTarget() bool {
-	return sp.Tags != nil && sp.Tags["resonate:target"] != ""
-}
-func (sp *storedPromise) IsTimer() bool {
-	return sp.Tags != nil && sp.Tags["resonate:timer"] == "true"
+	Promise
 }
 
 func (sp *storedPromise) toPromise() *Promise {
-	return &Promise{
-		ID:        sp.ID,
-		State:     sp.State,
-		Param:     sp.Param,
-		Value:     sp.Value,
-		Tags:      sp.Tags,
-		TimeoutAt: sp.TimeoutAt,
-		CreatedAt: sp.CreatedAt,
-		SettledAt: sp.SettledAt,
-	}
+	return &sp.Promise
 }
 
 // storedTask is the KV-persisted form of a task. TimeoutAt is serialized here
@@ -113,6 +88,7 @@ type OriginState struct {
 	Listeners map[string][]string        `json:"listeners"` // promise ID → listener addresses
 	Messages  []OutgoingMessage          `json:"messages"`  // outgoing NATS messages (execute, unblock, schedule-fire)
 	Timeouts  []OutgoingTimeout          `json:"timeouts"`  // outgoing JetStream scheduled messages
+	serverURL string                     `json:"-"`
 }
 
 func newOriginState(origin string) *OriginState {
@@ -156,32 +132,36 @@ func LoadState(kv jetstream.KeyValue, cache map[string]*cacheEntry, origin strin
 	if err := json.Unmarshal(entry.Value(), &state); err != nil {
 		return nil, 0, fmt.Errorf("unmarshal: %w", err)
 	}
-	if state.Promises == nil {
-		state.Promises = make(map[string]*storedPromise)
-	}
-	if state.Tasks == nil {
-		state.Tasks = make(map[string]*storedTask)
-	}
-	if state.Schedules == nil {
-		state.Schedules = make(map[string]*storedSchedule)
-	}
-	if state.Callbacks == nil {
-		state.Callbacks = make(map[string][]string)
-	}
-	if state.Listeners == nil {
-		state.Listeners = make(map[string][]string)
-	}
-	if state.Messages == nil {
-		state.Messages = []OutgoingMessage{}
-	}
-	if state.Timeouts == nil {
-		state.Timeouts = []OutgoingTimeout{}
-	}
-
+	initOriginState(&state)
 	state.Origin = origin
 	rev := entry.Revision()
 	cache[origin] = &cacheEntry{state: &state, revision: rev}
 	return &state, rev, nil
+}
+
+// initOriginState ensures all maps/slices in a loaded state are non-nil.
+func initOriginState(s *OriginState) {
+	if s.Promises == nil {
+		s.Promises = make(map[string]*storedPromise)
+	}
+	if s.Tasks == nil {
+		s.Tasks = make(map[string]*storedTask)
+	}
+	if s.Schedules == nil {
+		s.Schedules = make(map[string]*storedSchedule)
+	}
+	if s.Callbacks == nil {
+		s.Callbacks = make(map[string][]string)
+	}
+	if s.Listeners == nil {
+		s.Listeners = make(map[string][]string)
+	}
+	if s.Messages == nil {
+		s.Messages = []OutgoingMessage{}
+	}
+	if s.Timeouts == nil {
+		s.Timeouts = []OutgoingTimeout{}
+	}
 }
 
 // SaveState persists the origin's state with a CAS write against revision (a create

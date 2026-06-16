@@ -14,7 +14,6 @@ import (
 	"github.com/resonatehq/resonate-on-nats/internal"
 )
 
-const clientVersion = "2026-04-01"
 
 type Envelope struct {
 	Kind string          `json:"kind"`
@@ -72,7 +71,7 @@ func send(natsURL, origin string, req Envelope) (Envelope, error) {
 	defer sub.Unsubscribe() //nolint:errcheck
 
 	req.Head.CorrID = newClientCorrID()
-	req.Head.Version = clientVersion
+	req.Head.Version = internal.Version
 	req.Head.Origin = origin
 
 	body, err := json.Marshal(req)

@@ -28,9 +28,9 @@ func upsertMessage(state *OriginState, key, address string, message json.RawMess
 	state.Messages = append(state.Messages, OutgoingMessage{Key: key, Address: address, Message: message})
 }
 
-// appendExecuteMsg upserts an execute message for the task into the outbox, replacing any
+// upsertExecuteMsg upserts an execute message for the task into the outbox, replacing any
 // prior execute message for the same task (keyed by task ID).
-func appendExecuteMsg(state *OriginState, task *storedTask) {
+func upsertExecuteMsg(state *OriginState, task *storedTask) {
 	p, ok := state.Promises[task.ID]
 	if !ok || p.Tags == nil {
 		return
@@ -41,16 +41,18 @@ func appendExecuteMsg(state *OriginState, task *storedTask) {
 	}
 	msg := ExecuteMsg{
 		Kind: "execute",
+		Head: ExecuteMsgHead{ServerURL: state.serverURL},
 		Data: ExecuteMsgData{Task: ExecuteMsgTaskRef{ID: task.ID, Version: task.Version}},
 	}
 	b, _ := json.Marshal(msg)
 	upsertMessage(state, "execute:"+task.ID, addr, b)
 }
 
-// appendUnblockMsg upserts an unblock message for a single listener address.
-func appendUnblockMsg(state *OriginState, sp *storedPromise, addr string) {
+// upsertUnblockMsg upserts an unblock message for a single listener address.
+func upsertUnblockMsg(state *OriginState, sp *storedPromise, addr string) {
 	msg := UnblockMsg{
 		Kind: "unblock",
+		Head: UnblockMsgHead{ServerURL: state.serverURL},
 		Data: UnblockMsgData{Promise: sp.toPromise()},
 	}
 	b, _ := json.Marshal(msg)
@@ -285,7 +287,7 @@ func handleTaskRelease(state *OriginState, head *RequestHead, data *TaskReleaseD
 	task.PID = nil
 	expiresAt := now + TaskRetryTTL
 	task.TimeoutAt = &expiresAt
-	appendExecuteMsg(state, task)
+	upsertExecuteMsg(state, task)
 	appendTaskTimeout(state, task, TaskTimeoutTypeRetry)
 	return Response("task.release", head.CorrID, 200, struct{}{})
 }
@@ -370,7 +372,7 @@ func handleTaskContinue(state *OriginState, head *RequestHead, data *TaskContinu
 	task.State = "pending"
 	expiresAt := now + TaskRetryTTL
 	task.TimeoutAt = &expiresAt
-	appendExecuteMsg(state, task)
+	upsertExecuteMsg(state, task)
 	appendTaskTimeout(state, task, TaskTimeoutTypeRetry)
 	return Response("task.continue", head.CorrID, 200, struct{}{})
 }
@@ -438,7 +440,7 @@ func handleTaskFence(state *OriginState, head *RequestHead, data *TaskFenceData,
 		var created bool
 		actionPromise, childTask, created = applyPromiseCreate(state, data.createAction, now, now)
 		if created && childTask != nil && childTask.State == "pending" {
-			appendExecuteMsg(state, childTask)
+			upsertExecuteMsg(state, childTask)
 		}
 		actionStatus = 200
 
@@ -493,7 +495,7 @@ func handleTaskTimeout(state *OriginState, head *RequestHead, data *TaskTimeoutD
 		}
 		expiresAt := now + TaskRetryTTL
 		task.TimeoutAt = &expiresAt
-		appendExecuteMsg(state, task)
+		upsertExecuteMsg(state, task)
 		appendTaskTimeout(state, task, TaskTimeoutTypeRetry)
 
 	case TaskTimeoutTypeLease:
@@ -505,7 +507,7 @@ func handleTaskTimeout(state *OriginState, head *RequestHead, data *TaskTimeoutD
 		task.PID = nil
 		expiresAt := now + TaskRetryTTL
 		task.TimeoutAt = &expiresAt
-		appendExecuteMsg(state, task)
+		upsertExecuteMsg(state, task)
 		appendTaskTimeout(state, task, TaskTimeoutTypeRetry)
 	}
 	return nil
