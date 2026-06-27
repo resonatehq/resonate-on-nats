@@ -38,3 +38,11 @@ Run any command with `--help` for full flag documentation.
 State is persisted in JetStream KV, partitioned across one or more server instances. Each instance subscribes to a subset of partitions and processes messages serially per origin, using optimistic concurrency (CAS) for conflict-free multi-instance deployments.
 
 The `--debug` flag enables deterministic testing endpoints (`debug.start`, `debug.stop`, `debug.reset`, `debug.tick`, `debug.snap`) that let tests drive logical time.
+
+## License
+
+`resonate-on-nats` is licensed under the [Business Source License 1.1](LICENSE) (BUSL-1.1).
+
+This is **not** an open-source license. Non-production use (development, testing, evaluation) is permitted. **Any production use requires a commercial license from Resonate HQ, Inc.** On the Change Date (2030-07-01), each released version converts to the Apache License, Version 2.0.
+
+For commercial licensing, contact licensing@resonatehq.io.
