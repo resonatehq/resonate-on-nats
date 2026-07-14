@@ -463,15 +463,18 @@ func handleTaskFence(state *OriginState, head *RequestHead, data *TaskFenceData,
 }
 
 // handleTaskHeartbeat implements transitions 79–88.
-// Heartbeat always returns 200; only acquired tasks with matching version get their lease updated.
+// Heartbeat always returns 200; only acquired tasks with matching version and pid get their lease updated.
 func handleTaskHeartbeat(state *OriginState, head *RequestHead, data *TaskHeartbeatData, now int64) []byte {
 	for _, item := range data.Tasks {
 		task, ok := state.Tasks[item.ID]
 		if !ok {
 			continue // Row 79: not found → no-op
 		}
-		// Row 82: acquired + version matches → extend lease.
-		if task.State == "acquired" && task.Version == item.Version && task.TTL != nil {
+		// Row 82: acquired + version matches → extend lease. The presenting
+		// pid must be the holder: the lease is a dead-man's switch for the
+		// worker that acquired the task, so no other process may reset it.
+		if task.State == "acquired" && task.Version == item.Version && task.TTL != nil &&
+			task.PID != nil && *task.PID == data.PID {
 			expiresAt := now + *task.TTL
 			task.TimeoutAt = &expiresAt
 			appendTaskTimeout(state, task, TaskTimeoutTypeLease)

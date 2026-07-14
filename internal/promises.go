@@ -2,6 +2,7 @@ package internal
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -279,8 +280,21 @@ func handlePromiseRegisterCallback(state *OriginState, head *RequestHead, data *
 	return Response("promise.register_callback", head.CorrID, 200, promiseData{Promise: awaited.toPromise()})
 }
 
+// addressValid reports whether a listener address is deliverable:
+// http(s)://…, or poll://… carrying an @group (e.g. poll://any@default —
+// a bare poll://default names no group and could never be routed).
+func addressValid(a string) bool {
+	return strings.HasPrefix(a, "http://") || strings.HasPrefix(a, "https://") ||
+		(strings.HasPrefix(a, "poll://") && strings.Contains(a, "@"))
+}
+
 // handlePromiseRegisterListener implements transitions 122–130 from transitions-promises.md.
 func handlePromiseRegisterListener(state *OriginState, head *RequestHead, data *PromiseRegisterListenerData, _ int64) []byte {
+	// An undeliverable address is a malformed request, rejected before any
+	// state is consulted (400 precedes the 404 on a missing promise).
+	if !addressValid(data.Address) {
+		return Response("promise.register_listener", head.CorrID, 400, "bad request")
+	}
 	awaited, ok := state.Promises[data.Awaited]
 	if !ok {
 		return Response("promise.register_listener", head.CorrID, 404, "not found")
