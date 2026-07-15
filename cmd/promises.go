@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -37,6 +38,11 @@ var promisesGetCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		natsURL, origin := getClientFlags(cmd)
+		// Unless overridden, route to the promise's own state partition: the
+		// origin is the id's lineage root (the substring before the first ".").
+		if !cmd.Flags().Changed("origin") {
+			origin, _, _ = strings.Cut(args[0], ".")
+		}
 		data, _ := json.Marshal(map[string]string{"id": args[0]})
 		resp, err := send(natsURL, origin, Envelope{Kind: "promise.get", Data: data})
 		return printResponse(resp, err)
