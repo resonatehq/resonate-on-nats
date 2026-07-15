@@ -1,11 +1,14 @@
 package cmd
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/spf13/cobra"
 )
 
@@ -17,7 +20,9 @@ var invokeCmd = &cobra.Command{
 }
 
 func init() {
-	addClientFlags(invokeCmd)
+	// No --origin flag: an invocation is its own lineage root, so its origin
+	// is always derived from the promise id.
+	invokeCmd.Flags().String("nats-url", nats.DefaultURL, "NATS server URL")
 	invokeCmd.Flags().StringP("func", "f", "", "Function name (required)")
 	invokeCmd.Flags().StringArray("arg", nil, "Function argument as JSON value (repeatable)")
 	invokeCmd.Flags().String("json-args", "", "Function arguments as a JSON array (alternative to --arg)")
@@ -30,7 +35,13 @@ func init() {
 }
 
 func runInvoke(cmd *cobra.Command, args []string) error {
-	natsURL, origin := getClientFlags(cmd)
+	natsURL, _ := cmd.Flags().GetString("nats-url")
+
+	// An invocation is its own lineage root: its origin is the promise id's
+	// substring before the first ".". Workers derive the state partition from
+	// the id the same way, so any other origin would strand the promise in a
+	// partition nobody else looks at.
+	origin, _, _ := strings.Cut(args[0], ".")
 
 	funcName, _ := cmd.Flags().GetString("func")
 	argStrs, _ := cmd.Flags().GetStringArray("arg")
@@ -53,7 +64,8 @@ func runInvoke(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Encode func/args/version as a JSON string for param.data.
+	// Encode func/args/version as base64(JSON) for param.data — the wire
+	// format the SDK's codec produces and expects.
 	type funcPayload struct {
 		Func    string            `json:"func"`
 		Args    []json.RawMessage `json:"args"`
@@ -63,9 +75,17 @@ func runInvoke(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	paramData := base64.StdEncoding.EncodeToString(paramDataBytes)
 
+	// The same tags the SDK stamps on a top-level rpc: the promise is its own
+	// lineage origin, id-generation prefix, branch, and parent.
 	tags := map[string]string{
-		"resonate:invoke": target,
+		"resonate:target": target,
+		"resonate:origin": origin,
+		"resonate:prefix": args[0],
+		"resonate:branch": args[0],
+		"resonate:parent": args[0],
+		"resonate:scope":  "global",
 	}
 	if delay > 0 {
 		tags["resonate:delay"] = strconv.FormatInt(time.Now().Add(delay).UnixMilli(), 10)
@@ -80,7 +100,7 @@ func runInvoke(cmd *cobra.Command, args []string) error {
 	data, _ := json.Marshal(payload{
 		ID:        args[0],
 		TimeoutAt: time.Now().Add(timeout).UnixMilli(),
-		Param:     clientValue{Data: string(paramDataBytes)},
+		Param:     clientValue{Data: paramData},
 		Tags:      tags,
 	})
 
