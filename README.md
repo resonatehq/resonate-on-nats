@@ -13,6 +13,16 @@ This provider is **not drop-in**. It has no HTTP interface at all, and workers r
 
 This repository is source-available under BUSL-1.1, not Apache-2.0. Development, testing, and evaluation are free; production use needs a commercial license until the Change Date. See [License](#license).
 
+- [Read the docs for this provider](https://docs.resonatehq.io/deploy/providers/nats)
+- [Evaluate Resonate for your next project](https://docs.resonatehq.io/evaluate/)
+- [Runnable TypeScript and Python examples](https://github.com/resonatehq/nats-demos)
+- [Distributed Async Await — the concepts that power Resonate](https://www.distributed-async-await.io/)
+- [Join the Discord](https://resonatehq.io/discord)
+- [Subscribe to the Journal](https://journal.resonatehq.io/subscribe)
+- [Follow on X](https://x.com/resonatehqio)
+- [Follow on LinkedIn](https://www.linkedin.com/company/resonatehqio)
+- [Subscribe on YouTube](https://www.youtube.com/@resonatehqio)
+
 ## Requirements
 
 - **nats-server 2.14.x with JetStream enabled.** Durable timers use JetStream's built-in message schedules, and cron-style recurrence landed in 2.14. The repository builds against 2.14.2, so treat 2.14 as the supported floor.
@@ -147,6 +157,14 @@ Read this before you plan a production rollout.
 - **No authentication.** The server has no auth layer of its own. Anything protecting it has to come from your NATS deployment — accounts, users, and subject permissions.
 - **Lighter test coverage than the ScyllaDB provider.** Unit tests only, as above.
 - **The layout is not settled.** This is a young repository, and the subject scheme and partition model can still change. Check open pull requests before you build tooling against them.
+
+## Community
+
+- [Discord](https://resonatehq.io/discord)
+- [X](https://x.com/resonatehqio)
+- [LinkedIn](https://www.linkedin.com/company/resonatehqio)
+- [YouTube](https://www.youtube.com/@resonatehqio)
+- [Journal](https://journal.resonatehq.io)
 
 ## License
 
