@@ -42,6 +42,8 @@ Starts an embedded NATS server with a fresh store in a temporary directory, disc
 
 Workers connect over NATS, not HTTP, using `NatsNetwork` — which ships inside the SDKs rather than as a separate package. Your workflow code doesn't change. The client wiring does.
 
+The protocol version is `2026-04-01`.
+
 **TypeScript** — requires `@resonatehq/sdk` and the `@nats-io/transport-node` peer dependency:
 
 ```typescript
@@ -97,6 +99,8 @@ asyncio.run(main())
 Run any command with `--help` for full flag documentation.
 
 ## Configuration
+
+Configuration is by flags only. There are no environment variables and no config file.
 
 | Flag | `serve` default | `dev` default | Purpose |
 |---|---|---|---|
