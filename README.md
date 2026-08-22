@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./assets/banner-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="./assets/banner-light.png">
-    <img alt="Resonate on NATS — Resonate" src="./assets/banner-dark.png">
+    <img alt="Resonate on NATS" src="./assets/banner-dark.png">
   </picture>
 </p>
 
@@ -17,7 +17,7 @@ A [Resonate](https://resonatehq.io) server built on [NATS JetStream](https://doc
 
 Reach for it when NATS is already your backbone and you would rather not add a database and an HTTP service beside it. If you aren't already running NATS, run the core server on Postgres instead.
 
-This provider is **not drop-in**. It has no HTTP interface at all, and workers reach it over NATS — see [Connecting workers](#connecting-workers) before you plan around it.
+This provider is **not drop-in**. It has no HTTP interface at all, workers reach it over NATS, and only the TypeScript and Python SDKs have a NATS client — a team on Go, Rust, or Java can't use it today. See [Connecting workers](#connecting-workers) before you plan around it.
 
 This repository is source-available under BUSL-1.1, not Apache-2.0. Development, testing, and evaluation are free; production use needs a commercial license until the Change Date. See [License](#license).
 
@@ -107,10 +107,10 @@ asyncio.run(main())
 
 | Command | Description |
 |---|---|
-| `dev` | Start with an embedded NATS server and a fresh in-memory store |
+| `dev` | Start with an embedded NATS server and a fresh store in a temporary directory |
 | `serve` | Start and connect to an existing NATS server |
-| `promises` | Create, get, settle, and listen on promises |
-| `tasks` | Create, acquire, release, suspend, fulfill, and heartbeat tasks |
+| `promises` | Create and get promises, and register callbacks and listeners on them |
+| `tasks` | Create, get, acquire, release, heartbeat, fulfill, suspend, fence, halt, and continue tasks |
 | `schedules` | Create, get, and delete schedules |
 | `invoke` | Invoke a target with a promise |
 
@@ -119,6 +119,8 @@ Run any command with `--help` for full flag documentation.
 ## Configuration
 
 Configuration is by flags only. There are no environment variables and no config file.
+
+The client subcommands take `--nats-url` and `--origin` (default `default`); `--origin` selects the state partition.
 
 | Flag | `serve` default | `dev` default | Purpose |
 |---|---|---|---|
@@ -129,30 +131,24 @@ Configuration is by flags only. There are no environment variables and no config
 | `--port` | — | `4222` | Port for the embedded NATS server |
 | `--log-level` | `info` | `info` | Global flag — `debug`, `info`, `warn`, `error` |
 
-**`--debug` is a remote wipe switch.** It exposes endpoints that let tests drive logical time (`debug.start`, `debug.stop`, `debug.reset`, `debug.tick`, `debug.snap`). `debug.reset` purges the entire stream and every key in the KV bucket; `debug.start` halts outbox delivery server-wide. The server has no authentication of its own, so anyone who can publish to the request subject can invoke both. It defaults on in `dev` and off in `serve`. Leave it off in `serve`.
+**`--debug` is a remote wipe switch.** It exposes endpoints that let tests drive logical time (`debug.start`, `debug.stop`, `debug.reset`, `debug.tick`, `debug.snap`). `debug.reset` purges the entire stream and every origin key in the KV bucket; `debug.start` halts outbox delivery on every instance running with `--debug`. The server has no authentication of its own, so anyone who can publish to the request subject can invoke both.
+
+It defaults **on** in `dev`. Dev mode therefore exposes an unauthenticated remote-wipe surface on port 4222 — don't run it on a shared host.
 
 To run several instances, give them all the same `--partitions` and split the work with `--subscribe`:
 
 ```sh
-./resonate-on-nats serve --partitions 16 --subscribe 0,1,2,3
-./resonate-on-nats serve --partitions 16 --subscribe 4,5,6,7
+./resonate-on-nats serve --partitions 8 --subscribe 0,1,2,3
+./resonate-on-nats serve --partitions 8 --subscribe 4,5,6,7
 ```
 
-Every instance must agree on `--partitions`. Pick it with room to grow — changing it later means resharding.
+Every instance must agree on `--partitions`, and the union of their `--subscribe` sets must cover `0` through `partitions - 1`. A partition nobody subscribes to gets no consumer, so any request whose origin hashes there is never processed and the client blocks until its 30-second timeout. Pick the count with room to grow — changing it later means resharding.
 
 ## Architecture
 
-State is persisted in JetStream KV, partitioned across one or more server instances. Each instance subscribes to a subset of partitions and processes messages serially per origin, using optimistic concurrency (CAS) for conflict-free multi-instance deployments.
+State is persisted in JetStream KV, partitioned across one or more server instances. Each instance subscribes to a subset of partitions and processes messages serially per partition — and therefore per origin — using optimistic concurrency (CAS) for conflict-free multi-instance deployments.
 
 Requests go to `resonate.requests.{base64url(origin)}` and carry a `Resonate-Reply-To` header naming a private inbox. Workers receive on a unicast `resonate.recv.{group}.{pid}` and an anycast `resonate.recv.{group}`, queue-subscribed on the group so exactly one member gets each anycast message. Subjects are case-sensitive end to end and nothing normalizes case, so a publisher and a subscriber that disagree on capitalization will not find each other.
-
-## How it's tested
-
-Unit tests over the store, schedules, and tasks. There are no oracle-diff, crash, or linearizability suites — the [ScyllaDB provider](https://github.com/resonatehq/resonate-on-scylladb) ships those, this one does not yet.
-
-```sh
-go test ./...
-```
 
 ## What's not there yet
 
@@ -163,8 +159,16 @@ Read this before you plan a production rollout.
 - **No HTTP interface.** No REST surface, no health endpoint, and no way to point an HTTP-based SDK client at it.
 - **No search.** Neither `promise.search` nor `task.search` is a recognized kind, so both come back as `400 bad request`. Anything that queries promises by tag will not work.
 - **No authentication.** The server has no auth layer of its own. Anything protecting it has to come from your NATS deployment — accounts, users, and subject permissions.
-- **Lighter test coverage than the ScyllaDB provider.** Unit tests only, as above.
+- **Almost no test coverage.** Unit tests over helpers only; no crash or linearizability suites.
 - **The layout is not settled.** This is a young repository, and the subject scheme and partition model can still change. Check open pull requests before you build tooling against them.
+
+## How it's tested
+
+A handful of unit tests over pure helpers — KV key encoding, cron parsing, CLI argument parsing. The protocol handlers, the store, and the task state machine have no tests.
+
+```sh
+go test ./...
+```
 
 ## Community
 
